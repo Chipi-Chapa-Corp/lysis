@@ -2,22 +2,17 @@ extends RefCounted
 class_name Arsenal
 
 enum Reading {
-	VENTING = 10, SHOCK = 11, SPRAY = 12, TAILS = 19, TONGUES = 21, PROBOSCIS = 25, PARRY = 26, INHALE = 27,
-	LIMBS = 33, DASH = 34, FAN = 35, VACUOLE = 36, DART = 37,
+	SHOCK = 11, SPRAY = 12, TAILS = 19, TONGUES = 21, PROBOSCIS = 25,
+	LIMBS = 33, DASH = 34, DART = 37,
 }
 
 const KEYS := [
-	[CreatureVisual.Organ.REFLEXOR, "SHIFT", 12.0],
-	[CreatureVisual.Organ.JET, "SPACE", 14.0],
-	[CreatureVisual.Organ.FLAGELLUM, "SPACE", 16.0],
-	[CreatureVisual.Organ.SUCKER, "F", 0.0],
-	[CreatureVisual.Organ.VACUOLE, "R", 0.0],
-	[CreatureVisual.Organ.SHOCK, "LMB", 28.0],
-	[CreatureVisual.Organ.NEEDLER, "LMB", 15.0],
-	[CreatureVisual.Organ.LIMB, "LMB", 6.0],
-	[CreatureVisual.Organ.TOXIN, "RMB", 8.0],
+	[CreatureVisual.Organ.MANDIBLE, "RMB", 0.0],
+	[CreatureVisual.Organ.NEEDLER, "Q", 25.0],
+	[CreatureVisual.Organ.TOXIN, "E", 8.0],
+	[CreatureVisual.Organ.SHOCK, "SHIFT", 28.0],
+	[CreatureVisual.Organ.FLAGELLUM, "SPACE", 10.0],
 ]
-const LIVE_ARC := 0.9
 const WIND_FADE := 1.5
 const WOUND_UP := 0.75
 const RAM_SECONDS := 0.6
@@ -113,9 +108,9 @@ var _since_dash := INF
 
 
 func _init() -> void:
-	for binding: Array in KEYS:
+	for binding: Array in KEYS.filter(func(entry: Array) -> bool: return entry[2] > 0.0):
 		_bound.append(Ability.new(binding[0], binding[1], binding[2]))
-	for reading in [Reading.SHOCK, Reading.SPRAY, Reading.PARRY, Reading.DASH, Reading.FAN, Reading.VACUOLE, Reading.DART]:
+	for reading in [Reading.SHOCK, Reading.SPRAY, Reading.DASH, Reading.DART]:
 		_meters[reading] = Meter.new()
 
 
@@ -149,8 +144,8 @@ func read(cell: CreatureVisual, body: PackedFloat32Array, organs: PackedFloat32A
 	var cloud := clampf(_fuel_beside(cell) / STORM_PUFFS, 0.0, 1.0)
 	abilities.clear()
 	for ability in _bound:
-		if owned.has(ability.organ) and not (ability.organ == CreatureVisual.Organ.FLAGELLUM and owned.has(CreatureVisual.Organ.JET)):
-			ability.sync(_recovery(ability.organ, body), energy, _activity(ability.organ, body, synergies, cloud), delta)
+		if owned.has(ability.organ):
+			ability.sync(_recovery(ability.organ), energy, _activity(ability.organ, synergies, cloud), delta)
 			abilities.append(ability)
 	_kindle(cell, body, synergies, cloud)
 
@@ -159,38 +154,21 @@ func _owned(organs: PackedFloat32Array) -> Dictionary[int, bool]:
 	var owned: Dictionary[int, bool] = {}
 	for o in range(0, organs.size(), CreatureVisual.ORGAN_STRIDE):
 		var kind := int(organs[o])
-		if kind != CreatureVisual.Organ.SHOCK or _fires_freely(organs, o):
+		if kind != CreatureVisual.Organ.SHOCK or organs[o + 6] < 0.5:
 			owned[kind] = true
 	return owned
 
 
-func _fires_freely(organs: PackedFloat32Array, coil: int) -> bool:
-	if organs[coil + 6] > 0.5:
-		return false
-	return not range(0, organs.size(), CreatureVisual.ORGAN_STRIDE).any(func(o: int) -> bool:
-		return int(organs[o]) == CreatureVisual.Organ.ARMOR and absf(angle_difference(organs[o + 2], organs[coil + 2])) < LIVE_ARC)
-
-
-func _recovery(organ: int, body: PackedFloat32Array) -> float:
+func _recovery(organ: int) -> float:
 	match organ:
-		CreatureVisual.Organ.REFLEXOR: return 1.0 - _meters[Reading.FAN].share()
-		CreatureVisual.Organ.JET, CreatureVisual.Organ.FLAGELLUM: return 1.0 - _meters[Reading.DASH].share()
-		CreatureVisual.Organ.SUCKER: return clampf(body[Reading.PROBOSCIS], 0.0, 1.0)
-		CreatureVisual.Organ.VACUOLE: return 1.0 - _meters[Reading.VACUOLE].share()
+		CreatureVisual.Organ.FLAGELLUM: return 1.0 - _meters[Reading.DASH].share()
 		CreatureVisual.Organ.SHOCK: return 1.0 - _meters[Reading.SHOCK].share()
 		CreatureVisual.Organ.NEEDLER: return 1.0 - _meters[Reading.DART].share()
 	return 1.0
 
 
-func _activity(organ: int, body: PackedFloat32Array, synergies: int, cloud: float) -> float:
-	match organ:
-		CreatureVisual.Organ.REFLEXOR: return _meters[Reading.PARRY].share()
-		CreatureVisual.Organ.JET: return body[Reading.VENTING]
-		CreatureVisual.Organ.SUCKER: return minf(body[Reading.TONGUES], 1.0)
-		CreatureVisual.Organ.VACUOLE: return clampf(body[Reading.INHALE] / CreatureVisual.INHALE_SECONDS, 0.0, 1.0)
-		CreatureVisual.Organ.LIMB: return _wind if Lexicon.wired(synergies, Lexicon.Synergy.FLAIL) else 0.0
-		CreatureVisual.Organ.TOXIN: return cloud if Lexicon.wired(synergies, Lexicon.Synergy.STORM_CLOUD) else 0.0
-	return 0.0
+func _activity(organ: int, synergies: int, cloud: float) -> float:
+	return cloud if organ == CreatureVisual.Organ.TOXIN and Lexicon.wired(synergies, Lexicon.Synergy.STORM_CLOUD) else 0.0
 
 
 func _kindle(cell: CreatureVisual, body: PackedFloat32Array, synergies: int, cloud: float) -> void:

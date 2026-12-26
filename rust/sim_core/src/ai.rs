@@ -4,9 +4,9 @@ use crate::combat::{coil_range, storm_reach, Dart, DART_ENERGY, DART_RANGE, LAYE
 use crate::hit::FAN_ARC;
 use crate::terrain::Obstacle;
 use crate::types::*;
-use crate::world::{wrap_angle, Pickup, PlayerCell, Primitive, SporeBomb, MAX_ORGANS};
+use crate::world::{wrap_angle, Pickup, PlayerCell, Primitive, SporeBomb};
 
-const SIGHT: f32 = 15.0;
+const SIGHT: f32 = 10.5;
 const BOSS_SIGHT: f32 = 32.0;
 const AMBUSH_SIGHT: f32 = 5.0;
 const AT_GRIPS: f32 = 7.0;
@@ -24,13 +24,14 @@ const FORAGE_GAZE: f32 = 5.0;
 const DETOUR_LEAN: f32 = 1.5;
 const PATROL_RING: f32 = 0.58;
 const PATROL_PACE: f32 = 0.24;
-const MITOSIS_DNA: f32 = 98.0;
+const BOT_MAX_LEVEL: u8 = 2;
 const FANCY: f32 = 0.4;
 pub(crate) const HUMAN_LATENCY: usize = 13;
-const CLUMSINESS: f32 = 0.4;
+const CLUMSINESS: f32 = 0.72;
 const STARING: f32 = 0.8;
 
-const BOUT_SECONDS: (f32, f32) = (2.1, 3.1);
+const BOT_COMBAT_PACE: f32 = 0.78;
+const BOUT_SECONDS: (f32, f32) = (2.8, 4.2);
 const GOLDEN: f32 = 0.618_034;
 const BOUT_STAGGER: f32 = 0.35;
 const OPENING_BEAT: f32 = 0.55;
@@ -52,8 +53,8 @@ const BRACED_CHARGE: f32 = 0.55;
 const BRACE_GAP: f32 = 8.5;
 const LUNGE_ALARM: f32 = 9.5;
 const LUNGE_RUSH: f32 = 10.0;
-const SLIP_ODDS: f32 = 0.12;
-const VAULT_ODDS: f32 = 0.15;
+const SLIP_ODDS: f32 = 0.05;
+const VAULT_ODDS: f32 = 0.08;
 const VAULT_GAP: f32 = 5.5;
 const VAULT_LEAN: f32 = 0.5;
 const DUEL_LEAD: f32 = 0.0;
@@ -171,7 +172,6 @@ pub fn decide_input(cell: &PlayerCell, ctx: &AiContext<'_>) -> (PlayerInput, Opt
         None => swim(cell, remedy.or_else(|| forage(cell, ctx)).unwrap_or_else(|| patrol(cell, ctx)), ctx),
     };
     let input = PlayerInput {
-        mitosis: cell.dna > MITOSIS_DNA && cell.mitosis_cooldown <= 0.0 && enemy.is_some(),
         absorb: cell.genome.offer.is_some_and(|m| {
             let useful = m.organ().is_none_or(|kind| cell.organs.iter().any(|o| o.kind == kind));
             useful || chance(cell.whim as f32 + m as u8 as f32) < FANCY
@@ -426,9 +426,10 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
         rotate(to_enemy + enemy.vel * DUEL_LEAD, clumsy)
     };
     let aim = cell.pos + gaze;
+    let stride = if dash { way } else { way * BOT_COMBAT_PACE };
     PlayerInput {
-        move_x: way.x,
-        move_z: way.y,
+        move_x: stride.x,
+        move_z: stride.y,
         aim_x: aim.x,
         aim_z: aim.y,
         jet: dash,
@@ -442,22 +443,18 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
 }
 
 pub fn choose_next_upgrade(cell: &PlayerCell) -> Option<(OrganKind, f32)> {
-    let afford = |kind: OrganKind, at: f32| cell.dna >= cell.price(kind, at);
-    let owned = |kind: OrganKind| cell.organs.iter().any(|o| o.kind == kind);
-    if let Some(kind) = cell.genome.sale.filter(|kind| !owned(*kind) && cell.organs.len() < MAX_ORGANS) {
-        let at = cell.default_mount_angle(kind);
-        return afford(kind, at).then_some((kind, at));
-    }
-    let next = wishlist(cell, BUILDS[cell.build].plan)[0];
-    (afford(next.0, next.1) && cell.organs.len() < MAX_ORGANS).then_some(next)
+    let (kind, at) = wishlist(cell, BUILDS[cell.build].plan)[0];
+    (planned_level(cell, kind, at) < BOT_MAX_LEVEL && cell.dna >= cell.price(kind, at)).then_some((kind, at))
+}
+
+fn planned_level(cell: &PlayerCell, kind: OrganKind, at: f32) -> u8 {
+    let mounted = cell.organs.iter().filter(|o| o.kind == kind && wrap_angle(o.angle_offset - at).abs() < 0.12);
+    mounted.map(|o| o.level).max().unwrap_or(0)
 }
 
 pub fn wishlist(cell: &PlayerCell, plan: &[(OrganKind, f32)]) -> Vec<(OrganKind, f32)> {
     let mut wishes = plan.to_vec();
-    wishes.sort_by_key(|&(kind, at)| {
-        let mounted = cell.organs.iter().filter(|o| o.kind == kind && wrap_angle(o.angle_offset - at).abs() < 0.12);
-        mounted.map(|o| o.level).max().unwrap_or(0)
-    });
+    wishes.sort_by_key(|&(kind, at)| planned_level(cell, kind, at));
     wishes
 }
 
@@ -545,7 +542,7 @@ mod tests {
     #[test]
     fn a_duelist_circles_both_ways_with_its_nose_on_the_rival() {
         let inputs = bouts(6.0, |_, _| {});
-        assert!(inputs.iter().all(|i| i.free_move && i.aim_x > 5.0 && i.aim_z.abs() < 1.5 && Vec2::new(i.move_x, i.move_z).len() < 1.001));
+        assert!(inputs.iter().all(|i| i.free_move && i.aim_x > 5.0 && i.aim_z.abs() < 2.0 && Vec2::new(i.move_x, i.move_z).len() < BOT_COMBAT_PACE + 1e-3));
         let (left, right) = (share(&inputs, |i| i.move_z > 0.5), share(&inputs, |i| i.move_z < -0.5));
         assert!(left > 0.3 && right > 0.3, "left {left} right {right}");
     }
@@ -561,14 +558,14 @@ mod tests {
         let inputs = bouts(6.0, |_, _| {});
         let attacks = inputs.windows(2).filter(|pair| pair[1].shock && !pair[0].shock).count();
         let pause = inputs.len() as f32 * 0.183 / attacks as f32;
-        assert!((2.1..4.0).contains(&pause), "attacks every {pause} s");
+        assert!((2.8..5.5).contains(&pause), "attacks every {pause} s");
     }
 
     #[test]
     fn a_duelist_slips_only_a_few_of_the_telegraphed_lunges() {
         let inputs = bouts(5.0, |_, rival| (rival.lunge, rival.vel) = (0.3, Vec2::new(-25.0, 0.0)));
         let slipped = share(&inputs, |i| i.jet);
-        assert!((0.08..0.16).contains(&slipped), "slipped {slipped}");
+        assert!((0.03..0.07).contains(&slipped), "slipped {slipped}");
         assert!(inputs.iter().filter(|i| i.jet).all(|i| i.move_x.abs() < 1e-3 && i.move_z.abs() > 0.99), "a slip must go sideways");
         assert_eq!(share(&bouts(5.0, |_, _| {}), |i| i.jet), 0.0, "nothing to answer");
     }
@@ -603,7 +600,7 @@ mod tests {
     #[test]
     fn a_duelist_flinches_at_a_ripe_charge_but_not_at_a_green_or_distant_one() {
         let flinched = |gap: f32, charge: f32| share(&bouts(gap, |_, rival| rival.charge = charge), |i| i.jet);
-        assert!((0.08..0.16).contains(&flinched(7.0, 0.7)), "flinched {}", flinched(7.0, 0.7));
+        assert!((0.03..0.07).contains(&flinched(7.0, 0.7)), "flinched {}", flinched(7.0, 0.7));
         assert_eq!((flinched(7.0, 0.5), flinched(BRACE_GAP + 0.1, 0.7)), (0.0, 0.0));
     }
 
@@ -617,7 +614,7 @@ mod tests {
             assert!(inputs.iter().all(|i| i.move_x < -0.4 && !i.shock));
         }
         let vaulted = share(&bouts(5.0, |me, _| struck(me)), |i| i.jet);
-        assert!((0.1..0.2).contains(&vaulted), "vaulted {vaulted}");
+        assert!((0.05..0.11).contains(&vaulted), "vaulted {vaulted}");
     }
 
     #[test]
@@ -673,7 +670,7 @@ mod tests {
         assert!(surfed.len() > inputs.len() / 10, "surfed {} of {}", surfed.len(), inputs.len());
         for i in surfed {
             let (shot, way) = (Vec2::new(i.aim_x, i.aim_z).normalized(), Vec2::new(i.move_x, i.move_z));
-            assert!(shot.dot(way) < -0.99 && way.x < -0.5 && way.y.abs() > 0.5, "recoil must carry it back and off the line");
+            assert!(shot.dot(way.normalized()) < -0.99 && way.x < -0.5 && way.y.abs() > 0.5, "recoil must carry it back and off the line");
         }
     }
 
@@ -818,7 +815,7 @@ mod tests {
 
     #[test]
     fn a_pond_bot_fights_the_nearest_rival_in_sight_like_a_duelist() {
-        let inputs = Pond::empty().rival(1, 12.0).rival(2, -6.0).inputs();
+        let inputs = Pond::empty().rival(1, 9.0).rival(2, -6.0).inputs();
         assert!(inputs.iter().all(|i| i.aim_x < -5.0));
         assert!(share(&inputs, |i| i.shock) > 0.1);
     }
@@ -827,7 +824,7 @@ mod tests {
     fn a_pond_bot_grazes_until_a_rival_comes_within_sight() {
         let grazing = |x: f32| Pond::empty().rival(1, x).pickup(PickupKind::Flesh, 0.0, 9.0).inputs();
         assert!(heads(&grazing(SIGHT + 0.1), 0.0, 1.0));
-        assert!(grazing(SIGHT - 0.1).iter().all(|i| i.aim_x > 10.0));
+        assert!(grazing(SIGHT - 0.1).iter().all(|i| i.aim_x > 9.0));
     }
 
     #[test]
@@ -916,5 +913,28 @@ mod tests {
             let complete = build.plan.iter().all(|(kind, at)| bot.organs.iter().any(|o| o.kind == *kind && wrap_angle(o.angle_offset - at).abs() < 0.01));
             assert!(complete, "{} ended up as {:?}", build.name, bot.organs.iter().map(|o| o.kind).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn a_rich_bot_stops_growing_once_every_planned_organ_hits_level_two() {
+        for (index, build) in BUILDS.iter().enumerate() {
+            let mut sim = WorldSim::new(42, GameMode::Ffa);
+            sim.add_player(-100, true, 1);
+            sim.adopt_build(-100, index, 1);
+            let bot = &mut sim.players[0];
+            bot.dna = 1e6;
+            bot.genome.sale = OrganKind::ALL.into_iter().find(|kind| build.plan.iter().all(|(planned, _)| planned != kind));
+            let purchases = (0..100).map_while(|_| choose_next_upgrade(bot).map(|(kind, at)| bot.attach_or_upgrade_organ(kind, at))).count();
+            assert_eq!(purchases, build.plan.len() * BOT_MAX_LEVEL as usize - 2, "{}", build.name);
+            assert_eq!(bot.organs.len(), build.plan.len(), "{} bought outside its plan", build.name);
+            assert!(bot.organs.iter().all(|o| o.level == BOT_MAX_LEVEL), "{} grew {:?}", build.name, bot.organs);
+        }
+    }
+
+    #[test]
+    fn a_rich_bot_never_clones_itself() {
+        let mut me = forager(0.0);
+        me.dna = 1e6;
+        assert!(Pond::empty().rival(1, 6.0).inputs_of(&me).iter().all(|i| !i.mitosis));
     }
 }

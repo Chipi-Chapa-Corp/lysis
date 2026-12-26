@@ -757,11 +757,12 @@ fn a_human_like_bot_sees_a_beat_later_than_the_ceiling() {
         (bot.is_ai, bot.skill, bot.latency) = (true, 1.0, latency);
         sim.players[1].infancy = 0.0;
         run(&mut sim, 0.5);
-        sim.players[1].pos = Vec2::new(0.0, 7.0);
+        let before_z = sim.players[0].input.aim_z;
+        sim.players[1].pos = sim.players[0].pos + Vec2::new(0.0, 7.0);
         sim.players[1].regrow_body();
         (0..60).find(|_| {
             sim.step(DT);
-            sim.players[0].input.aim_z > 3.0
+            sim.players[0].input.aim_z > before_z + 3.5
         })
     };
     let (ceiling, human) = (noticed(0).unwrap(), noticed(13).unwrap());
@@ -996,7 +997,7 @@ fn a_solo_match_starts_humble_and_far_from_the_player() {
         sim.ensure_solo_rivals(3);
         let me = sim.players[0].pos;
         for bot in &sim.players[1..] {
-            assert!((bot.pos - me).len() >= 24.0 && bot.dna <= 15.0 && (0.32..=0.44).contains(&bot.skill));
+            assert!((bot.pos - me).len() >= 24.0 && bot.dna <= 15.0 && (0.24..=0.36).contains(&bot.skill));
             assert!(bot.organs.len() == 2 && bot.organs.iter().all(|o| o.level == 1), "{} starts with {:?}", bot.build_name(), bot.organs);
             assert!(bot.organs.iter().any(|o| o.kind == Flagellum));
         }
@@ -1011,7 +1012,7 @@ fn a_bot_gives_up_a_chase_it_cannot_win_until_it_is_struck_again() {
     let keep_ahead = |sim: &mut WorldSim, seconds: f32| {
         let mut hunted = 0.0;
         for _ in 0..(seconds / DT) as usize {
-            sim.players[1].pos = sim.players[0].pos + Vec2::from_angle(sim.time * 0.3) * 10.0;
+            sim.players[1].pos = sim.players[0].pos + Vec2::from_angle(sim.time * 0.3) * 9.0;
             sim.step(DT);
             hunted += if sim.players[0].quarry == 2 { DT } else { 0.0 };
         }
