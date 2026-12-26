@@ -151,6 +151,23 @@ impl PrimordialSim {
     }
 
     #[func]
+    fn get_grafts_buffer(&mut self, peer_id: i32) -> PackedFloat32Array {
+        let Some(p) = self.world.players.iter().find(|p| p.peer_id == peer_id) else {
+            return PackedFloat32Array::new();
+        };
+        if p.held_graft.is_none() && p.patches.is_empty() {
+            return PackedFloat32Array::new();
+        }
+        self.instances.clear();
+        let held = p.held_graft.map_or([0.0; 3], |held| [held.mount, held.donor_peer as f32, 1.0]);
+        self.instances.extend(held);
+        for patch in &p.patches {
+            self.instances.extend([patch.angle, patch.size, patch.donor_peer as f32]);
+        }
+        PackedFloat32Array::from(self.instances.as_slice())
+    }
+
+    #[func]
     fn buy_organ(&mut self, peer_id: i32, organ_kind: i32, angle_offset: f32) -> bool {
         self.world.try_buy_organ(
             peer_id,
@@ -492,7 +509,7 @@ impl PrimordialSim {
             if p.in_upwelling() { 1.0 } else { 0.0 },
             if p.can_dive(-1) { 1.0 } else { 0.0 },
             if p.can_dive(1) { 1.0 } else { 0.0 },
-            if p.tongues.is_empty() { 1.0 - p.tongue_cooldown / tongue::RELOAD_SECONDS } else { 0.0 },
+            if p.tongues.is_empty() { (1.0 - p.tongue_cooldown / tongue::RELOAD_SECONDS).clamp(0.0, 1.0) } else { 0.0 },
             p.parry,
             p.inhale,
             p.riposte,

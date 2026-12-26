@@ -1,7 +1,7 @@
-use crate::body::{rotate, segment_hits_disc, span, COIL_LENGTH, TAIL_POINTS};
+use crate::body::{rotate, segment_hits_disc, COIL_LENGTH, TAIL_POINTS};
 use crate::genome::{Mutation, Synergy, LIVE_ARC};
-use crate::hit::{temper, Blow, Origin, Verdict, FAN_ARC};
-use crate::limb::{Limb, Socket};
+use crate::hit::{temper, Blow, Origin, Verdict};
+use crate::limb::Limb;
 use crate::terrain::ObstacleKind;
 use crate::types::*;
 use crate::world::*;
@@ -25,7 +25,8 @@ const SERRATED: f32 = 1.25;
 
 const SHOCK_ENERGY: f32 = 28.0;
 const PARALYSIS: f32 = 0.75;
-const JOLT: f32 = 0.15;
+const JOLT: f32 = 0.35;
+const GROUNDED_SPARKS: f32 = 0.6;
 const HAND_COIL_ENERGY: f32 = 15.0;
 const HAND_COIL_RELOAD: f32 = 1.3;
 const HAND_COIL_GAP: f32 = 0.9;
@@ -41,21 +42,6 @@ pub(crate) const STORM_GATHER: f32 = 7.5;
 const STORM_BURNS: f32 = 0.6;
 const STORM_PUSH: f32 = 9.0;
 const STORM_AFTERGLOW: f32 = 0.3;
-
-const PARRY_WINDOW: f32 = 0.34;
-const PARRY_RELOAD: f32 = 2.4;
-const PARRY_REWARD_RELOAD: f32 = 0.7;
-const FAN_GAP: f32 = 0.45;
-const FAN_REACH: f32 = 0.5;
-const PARRY_ENERGY: f32 = 10.0;
-const PARRY_STUN: f32 = 0.55;
-const BARE_PARRY_WINDOW: f32 = 0.25;
-const BARE_PARRY_RELOAD: f32 = 1.15;
-const BARE_PARRY_STUN: f32 = 0.60;
-const PARRY_SHOVE: f32 = 6.5;
-const PARRY_BOUNCE: f32 = 0.25;
-const BURST_LOCKOUT: f32 = 0.50;
-const RIPOSTE_SECONDS: f32 = 2.2;
 
 const INHALE_FULL: f32 = 1.1;
 const INHALE_ENERGY: f32 = 15.0;
@@ -77,20 +63,22 @@ pub const DART_SPEED: f32 = 34.0;
 const HOMING: f32 = 1.3;
 const DART_LIFETIME: f32 = 0.52;
 pub(crate) const DART_RANGE: f32 = DART_SPEED * DART_LIFETIME * 0.8;
-pub(crate) const DART_ENERGY: f32 = 18.0;
+pub(crate) const DART_ENERGY: f32 = 25.0;
 const RECOIL: f32 = 5.0;
 const RECOIL_TOP_SPEED: f32 = 7.0;
 const RECOIL_LEVERAGE: f32 = 0.35;
-const SURF_KICK: f32 = 11.5;
+const SURF_KICK: f32 = 8.5;
 const SURF_TOP_SPEED: f32 = 14.5;
 const DART_PRIME: f32 = 0.40;
 const DART_SPENT: f32 = 0.45;
 const HELD_SWIVEL: f32 = 0.20;
-const DART_RELOAD: f32 = 0.70;
+const DART_RELOAD: f32 = 1.45;
 const BARREL_HASTE: f32 = 0.35;
 const DART_SWIVEL: f32 = 0.90;
 const DART_LENGTH: f32 = 0.55;
 const RAILGUN_SHARE: f32 = 1.4;
+const RAILGUN_STUN: f32 = 0.08;
+const DART_SHOVE: f32 = 0.06;
 
 const CAPSULE_ENERGY: f32 = 5.0;
 const CAPSULE_PUFFS: usize = 3;
@@ -220,6 +208,13 @@ enum Target {
     Prey(usize),
 }
 
+struct Strike {
+    target: Target,
+    from: Vec2,
+    at: Vec2,
+    gap: f32,
+}
+
 impl PlayerCell {
     pub fn grounded(&self, slot: usize) -> bool {
         let coil = &self.organs[slot];
@@ -250,31 +245,6 @@ impl PlayerCell {
         self.follow_body();
     }
 
-    fn return_angle(&self, from: Vec2) -> f32 {
-        let toward = (from - self.pos).angle();
-        let off = |fan: &f32| wrap_angle(fan - toward).abs();
-        let fan = self.fans().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap();
-        let aim = (Vec2::new(self.input.aim_x, self.input.aim_z) - from).angle();
-        fan + wrap_angle(aim - fan).clamp(-FAN_ARC, FAN_ARC)
-    }
-
-    fn bare_guard(&self) -> Option<Socket> {
-        let nose = || Socket { at: self.body.mount_point(0.0), out: self.body.mount_dir(0.0), vel: self.body.mount_velocity(0.0) };
-        (self.organ_power(OrganKind::Reflexor) == 0.0).then(nose)
-    }
-
-    fn charge(&self) -> Option<(Vec2, Vec2)> {
-        (self.lunge > 0.0 || self.ramming > 0.0).then(|| (self.pos, self.body.mount_point(0.0)))
-    }
-
-    fn reward_parry(&mut self) {
-        (self.parry, self.parry_hit) = (0.0, true);
-        self.parry_cooldown = PARRY_REWARD_RELOAD;
-        self.riposte = RIPOSTE_SECONDS;
-        self.energy = (self.energy + PARRY_ENERGY * 1.5).min(self.max_energy);
-        self.ledger.parries += 1;
-    }
-
     pub(crate) fn wear(&mut self, kind: OrganKind, effort: f32) {
         self.organs.iter_mut().filter(|o| o.kind == kind).for_each(|o| o.wear(effort));
     }
@@ -286,8 +256,17 @@ impl PlayerCell {
     }
 
     pub fn free_coils(&self) -> f32 {
-        let free = |slot: &usize| self.organs[*slot].kind == OrganKind::Shock && !self.grounded(*slot) && !self.on_limb(*slot);
-        (0..self.organs.len()).filter(free).map(|slot| self.organs[slot].power()).sum()
+        self.body_coils().map(|slot| self.organs[slot].power()).sum()
+    }
+
+    fn body_coils(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.organs.len()).filter(|&slot| self.organs[slot].kind == OrganKind::Shock && !self.on_limb(slot))
+    }
+
+    fn insulated(&self, at: Vec2) -> bool {
+        let mount = self.body.nearest_surface(at).mount();
+        let cover = self.find_covering_organ(mount, true, false).or_else(|| self.find_covering_organ(mount, false, false));
+        cover.is_some_and(|slot| self.organs[slot].kind == OrganKind::Armor || self.organs[slot].kind.is_blade())
     }
 
     pub fn hand_reach(&self, limb: &Limb) -> f32 {
@@ -335,7 +314,7 @@ impl PlayerCell {
 }
 
 pub(crate) fn coil_range(power: f32) -> f32 {
-    4.2 + power * 0.65
+    5.5 + power * 0.8
 }
 
 pub(crate) fn storm_reach(fuel: f32) -> f32 {
@@ -439,74 +418,9 @@ impl WorldSim {
         heat
     }
 
-    pub(crate) fn try_parry(&mut self, idx: usize) {
-        let p = &mut self.players[idx];
-        if p.was_parrying && p.parry <= 0.0 {
-            (p.was_parrying, p.parry_hit) = (false, false);
-        }
-        let power = p.organ_power(OrganKind::Reflexor);
-        let bare = power == 0.0;
-        let (window, reload) = if bare {
-            (BARE_PARRY_WINDOW, BARE_PARRY_RELOAD)
-        } else {
-            (PARRY_WINDOW * (0.85 + 0.15 * power) * if p.mutated(Mutation::Mirror) { 1.5 } else { 1.0 }, PARRY_RELOAD)
-        };
-        if !p.input.parry || p.parry_cooldown > 0.0 || p.energy < PARRY_ENERGY || p.stun > 0.0 {
-            return;
-        }
-        p.energy -= PARRY_ENERGY;
-        (p.parry, p.parry_cooldown, p.parry_hit, p.was_parrying) = (window, reload, false, true);
-        if bare {
-            p.lunge = p.lunge.max(0.0);
-        }
-    }
+    pub(crate) fn try_parry(&mut self, _idx: usize) {}
 
-    pub(crate) fn catch_blades(&mut self, idx: usize) {
-        if self.players[idx].parry <= 0.0 {
-            return;
-        }
-        for i in 0..self.players.len() {
-            let (d, a) = (&self.players[idx], &self.players[i]);
-            if i == idx || !a.alive || a.stun > 0.0 || (a.y - d.y).abs() > LAYER_REACH || self.are_friends(idx, i) {
-                continue;
-            }
-            let bare = d.bare_guard();
-            let charge = bare.and_then(|_| a.charge());
-            let fans = (0..d.organs.len()).filter(|&slot| d.organs[slot].kind == OrganKind::Reflexor).map(|slot| d.socket(slot)).chain(bare);
-            let caught = fans.map(|fan| (fan, fan.at + fan.out * (FAN_GAP * d.body.scale))).find(|(_, center)| {
-                let blades = a.body.rods.iter().filter(|rod| rod.sharp).map(|rod| span(&a.body, rod));
-                blades.chain(charge).any(|(root, tip)| segment_hits_disc(root, tip, *center, FAN_REACH * d.body.scale))
-            });
-            if let Some((fan, center)) = caught {
-                let closing = (a.vel - d.vel).dot(fan.out * -1.0).max(0.0);
-                self.repel(idx, i, center, closing);
-            }
-        }
-    }
-
-    pub(crate) fn repel(&mut self, defender: usize, attacker: usize, at: Vec2, fury: f32) {
-        let d = &mut self.players[defender];
-        let power = d.organ_power(OrganKind::Reflexor);
-        let (strength, stun) = if power == 0.0 { (1.0, BARE_PARRY_STUN) } else { (power * if d.mutated(Mutation::Mirror) { 1.6 } else { 1.0 }, PARRY_STUN) };
-        d.reward_parry();
-        d.wear(OrganKind::Reflexor, 0.06);
-        let (pos, vel, y, bastion) = (d.pos, d.vel, d.y, d.wired(Synergy::Bastion));
-        let a = &mut self.players[attacker];
-        a.stun = a.stun.max(stun);
-        let away = (a.pos - pos).normalized();
-        let closing = (vel - a.vel).dot(away).max(0.0);
-        a.shove(away * (a.body.mass * (closing * (1.0 + PARRY_BOUNCE) + PARRY_SHOVE)));
-        a.was_charging |= a.charge > 0.0;
-        (a.lunge, a.dash_timer, a.burst_speed, a.charge) = (0.0, 0.0, 0.0, 0.0);
-        a.lunge_cooldown = a.lunge_cooldown.max(BURST_LOCKOUT);
-        let force = (8.5 + fury * 0.65) * strength.sqrt();
-        self.deliver(Blow { attacker: defender, victim: attacker, origin: Origin::Counter, harm: Harm::Crush, force, at });
-        self.wave(WaveKind::Parry, at, y, 2.6);
-        self.events.push(SimEvent::at(EVENT_PARRY, at, y, 1.0, self.players[defender].peer_id as f32));
-        if bastion {
-            self.blast(defender, 0.6);
-        }
-    }
+    pub(crate) fn catch_blades(&mut self, _idx: usize) {}
 
     pub(crate) fn step_inhale(&mut self, idx: usize, dt: f32) {
         let p = &mut self.players[idx];
@@ -701,12 +615,12 @@ impl WorldSim {
             self.spark_hand(idx, limb);
         }
         let p = &self.players[idx];
-        let slots: Vec<usize> = (0..p.organs.len()).filter(|&i| p.organs[i].kind == OrganKind::Shock && !p.grounded(i) && !p.on_limb(i)).collect();
+        let slots: Vec<usize> = p.body_coils().collect();
         let triggered = if p.input.free_move { p.input.inhale } else { p.input.shock };
         if !triggered || p.shock_cooldown > 0.0 || p.energy < SHOCK_ENERGY || slots.is_empty() {
             return;
         }
-        let power: f32 = slots.iter().map(|&i| p.organs[i].power()).sum();
+        let power = p.free_coils();
         let haste = p.coil_haste();
         let p = &mut self.players[idx];
         p.shock_cooldown = (2.4 - (power - 1.0) * 0.18).max(1.45) * haste;
@@ -715,7 +629,7 @@ impl WorldSim {
         if self.ignite(idx, idx, power) {
             return;
         }
-        self.discharge(Shock { shooter: idx, slots, origin: Origin::Bolt, damage: 9.0 + power * 1.6, power, range: coil_range(power), jolt: JOLT });
+        self.discharge(Shock { shooter: idx, slots, origin: Origin::Bolt, damage: 14.0 + power * 5.0, power, range: coil_range(power), jolt: JOLT });
     }
 
     fn spark_hand(&mut self, idx: usize, limb: usize) {
@@ -726,8 +640,7 @@ impl WorldSim {
             return;
         }
         let power = p.organs[slot].power();
-        let close = |(target, at): &(Target, Vec2)| (p.spark_tip(slot) - *at).len() < HAND_COIL_GAP + if let Target::Prey(i) = target { self.primitives[*i].radius } else { 0.0 };
-        let caught = self.shock_targets(idx, p.spark_tip(slot)).iter().any(close);
+        let caught = self.strikes(idx, |_| p.spark_tip(slot)).iter().any(|s| s.gap < HAND_COIL_GAP);
         let haste = p.coil_haste();
         if !caught && !self.primed(idx) {
             return;
@@ -804,75 +717,73 @@ impl WorldSim {
         let me = &self.players[shooter];
         let y = me.y;
         let hand = (shock.origin != Origin::Bolt).then(|| me.spark_tip(shock.slots[0]));
-        let gap = |target: Target, at: Vec2| match (hand, target) {
-            (Some(tip), Target::Prey(i)) => (tip - at).len() - self.primitives[i].radius,
-            (Some(tip), _) => (tip - at).len(),
-            _ => me.body.nearest_surface(at).distance,
-        };
-        let mut targets: Vec<(Target, Vec2, f32)> = self
-            .shock_targets(shooter, hand.unwrap_or(me.pos))
-            .into_iter()
-            .map(|(target, at)| (target, at, gap(target, at)))
-            .filter(|(_, at, gap)| *gap < shock.range && !self.walled(me.pos, *at, y))
-            .collect();
-        targets.sort_by(|a, b| (matches!(a.0, Target::Prey(_)), a.2).partial_cmp(&(matches!(b.0, Target::Prey(_)), b.2)).unwrap());
-
-        let coils: Vec<f32> = shock.slots.iter().map(|&slot| me.organs[slot].angle_offset).collect();
-        let chained = self.players[shooter].mutated(Mutation::ChainLightning);
-        for k in 0..coils.len() {
-            let Some(&(target, at, _)) = targets.get(k) else {
-                if targets.is_empty() {
-                    let body = &self.players[shooter].body;
-                    let tip = body.coil_tip(coils[k]);
-                    let end = tip + rotate(body.mount_dir(coils[k]), self.rng.range(-0.5, 0.5)) * 1.3;
-                    self.arc(shooter, tip, end, y, 0.5, 0.0);
-                }
-                continue;
-            };
-            let from = hand.unwrap_or_else(|| self.players[shooter].body.spark_gap(&coils, at));
-            let mut end = self.electrocute(&shock, target, from, shock.damage);
-            let mut struck = vec![target];
-            for _ in 0..if chained { CHAIN_JUMPS } else { 0 } {
-                let next = self.shock_targets(shooter, end).into_iter().filter(|(t, at)| !struck.contains(t) && (*at - end).len() < CHAIN_RANGE);
-                let Some((next, _)) = next.min_by(|a, b| (a.1 - end).len_sq().total_cmp(&(b.1 - end).len_sq())) else { break };
-                struck.push(next);
-                end = self.electrocute(&shock, next, end, shock.damage * 0.75);
+        let launch = |center: Vec2| hand.unwrap_or_else(|| me.body.nearest_surface(center).point);
+        let reached = self.strikes(shooter, launch).into_iter().filter(|s| s.gap < shock.range && !self.walled(me.pos, s.at, y));
+        let rank = |s: &Strike| (matches!(s.target, Target::Prey(_)), s.gap);
+        let Some(first) = reached.min_by(|a, b| rank(a).partial_cmp(&rank(b)).unwrap()) else {
+            for &slot in &shock.slots {
+                let me = &self.players[shooter];
+                let coil = me.organs[slot].angle_offset;
+                let (tip, out) = (me.body.coil_tip(coil), me.body.mount_dir(coil));
+                let end = tip + rotate(out, self.rng.range(-0.5, 0.5)) * 1.3;
+                self.arc(shooter, tip, end, y, 0.5, 0.0);
             }
+            return;
+        };
+        self.electrocute(&shock, &first, shock.damage);
+        let mut end = first.at;
+        let mut struck = vec![first.target];
+        for _ in 0..if self.players[shooter].mutated(Mutation::ChainLightning) { CHAIN_JUMPS } else { 0 } {
+            let near = self.strikes(shooter, |_| end).into_iter().filter(|s| !struck.contains(&s.target) && s.gap < CHAIN_RANGE);
+            let Some(next) = near.min_by(|a, b| a.gap.total_cmp(&b.gap)) else { break };
+            self.electrocute(&shock, &next, shock.damage * 0.75);
+            end = next.at;
+            struck.push(next.target);
         }
     }
 
-    fn shock_targets(&self, shooter: usize, from: Vec2) -> Vec<(Target, Vec2)> {
+    fn strikes(&self, shooter: usize, launch: impl Fn(Vec2) -> Vec2) -> Vec<Strike> {
         let (peer, y) = (self.players[shooter].peer_id, self.players[shooter].y);
         let rivals = (0..self.players.len())
             .filter(|&i| i != shooter && self.players[i].alive && (self.players[i].y - y).abs() <= LAYER_REACH)
             .filter(|&i| !self.are_friends(shooter, i))
-            .map(|i| (Target::Cell(i), self.players[i].body.nearest_surface(from).point));
+            .map(|i| {
+                let from = launch(self.players[i].pos);
+                let hit = self.players[i].body.nearest_surface(from);
+                Strike { target: Target::Cell(i), from, at: hit.point, gap: hit.distance }
+            });
         let prey = self
             .primitives
             .iter()
             .enumerate()
             .filter(|(_, m)| m.active && m.captor == 0 && m.species != PrimitiveSpecies::Photocyte && (m.y - y).abs() <= LAYER_REACH)
             .filter(|(_, m)| m.species != PrimitiveSpecies::PlayerClone || m.owner_peer != peer)
-            .map(|(i, m)| (Target::Prey(i), m.pos));
+            .map(|(i, m)| {
+                let from = launch(m.pos);
+                Strike { target: Target::Prey(i), from, at: m.pos, gap: (m.pos - from).len() - m.radius }
+            });
         rivals.chain(prey).collect()
     }
 
-    fn electrocute(&mut self, shock: &Shock, target: Target, from: Vec2, damage: f32) -> Vec2 {
-        let shooter = shock.shooter;
-        match target {
+    fn electrocute(&mut self, shock: &Shock, strike: &Strike, damage: f32) {
+        let (shooter, from, at) = (shock.shooter, strike.from, strike.at);
+        match strike.target {
             Target::Cell(i) => {
-                let p = &self.players[i];
-                let (at, depth) = (p.body.nearest_surface(from).point, p.y);
-                let grip = match self.deliver(Blow { attacker: shooter, victim: i, origin: shock.origin, harm: Harm::Shock, force: damage, at }) {
-                    Verdict::Landed(_) => 1.0,
-                    Verdict::Blocked(_) => 0.45,
-                    Verdict::Ignored | Verdict::Parried => 0.0,
+                let depth = self.players[i].y;
+                let grip = if shock.origin == Origin::Bolt && self.players[i].insulated(at) {
+                    self.events.push(SimEvent::at(EVENT_BLOCK_CLANG, at, depth, GROUNDED_SPARKS, 0.0));
+                    0.0
+                } else {
+                    match self.deliver(Blow { attacker: shooter, victim: i, origin: shock.origin, harm: Harm::Shock, force: damage, at }) {
+                        Verdict::Landed(_) => 1.0,
+                        Verdict::Blocked(_) => 0.45,
+                        _ => 0.0,
+                    }
                 };
                 let p = &mut self.players[i];
                 p.stun = p.stun.max(shock.jolt * grip);
                 self.arc(shooter, from, at, depth, 0.4 + 0.6 * grip, 1.0);
                 self.ignite(shooter, i, shock.power);
-                at
             }
             Target::Prey(i) => {
                 let m = &mut self.primitives[i];
@@ -885,7 +796,6 @@ impl WorldSim {
                 }
                 self.arc(shooter, from, m.pos, m.y, 0.9, 0.5);
                 self.ignite_at(shooter, m.pos, m.y, m.radius, shock.power);
-                m.pos
             }
         }
     }
@@ -1082,35 +992,30 @@ impl WorldSim {
             let Some(entry) = v.body.entry(from, tip) else { continue };
             let mount = entry.mount();
             let plated = v.find_covering_organ(mount, true, false).is_some();
-            let parried = v.deflects(d.pos);
             let Some(owner) = owner else { return false };
             let share = if plated && !d.charged { 0.6 } else { 1.0 };
             let blow = Blow { attacker: owner, victim: i, origin: Origin::Dart, harm: Harm::Dart, force: d.bite() * share, at: entry.point };
-            let verdict = if parried { Verdict::Parried } else { self.deliver(blow) };
+            let verdict = self.deliver(blow);
             if let Verdict::Landed(_) | Verdict::Blocked(_) = verdict
                 && let Some(payload) = d.payload.take()
             {
                 self.pop(payload, owner, entry.point, d.y, if plated && !d.charged { CAPSULE_BLOCKED } else { 1.0 });
             }
-            if parried || plated && !d.charged {
+            if plated && !d.charged {
                 let along = d.vel.dot(entry.normal);
                 let v = &mut self.players[i];
-                d.vel = if parried { Vec2::from_angle(v.return_angle(entry.point)) * (d.vel.len() * 1.2) } else { (d.vel - entry.normal * (2.0 * along)) * 0.75 };
+                d.vel = (d.vel - entry.normal * (2.0 * along)) * 0.75;
                 d.pos = entry.point + d.vel.normalized() * 0.3;
                 d.owner_peer = v.peer_id;
                 d.ttl = d.ttl.max(DART_LIFETIME * 0.7);
-                d.damage *= if parried { 1.5 } else { 1.0 };
                 self.events.push(SimEvent::at(EVENT_DEFLECT, entry.point, d.y, 1.0, v.peer_id as f32));
-                if parried {
-                    v.reward_parry();
-                }
                 return true;
             }
             if let Verdict::Landed(dealt) | Verdict::Blocked(dealt) = verdict {
                 let v = &mut self.players[i];
                 v.snare();
                 if d.charged {
-                    v.stun = v.stun.max(0.16);
+                    v.stun = v.stun.max(RAILGUN_STUN);
                 }
                 let out = v.body.mount_dir(mount).angle();
                 self.events.push(SimEvent::at(EVENT_PIERCE, entry.point, d.y, dealt * 0.7, out));
@@ -1121,12 +1026,12 @@ impl WorldSim {
             let m = &mut self.primitives[i];
             if m.active && m.captor == 0 && (m.y - d.y).abs() < LAYER_REACH && segment_hits_disc(from, tip, m.pos, m.radius * 0.8) {
                 m.hp -= d.damage;
-                m.vel += d.vel * 0.12;
+                m.vel += d.vel * DART_SHOVE;
                 m.stun = 0.4;
                 m.active = m.hp > 0.0;
                 let m = m.clone();
                 if !m.active {
-                    self.rupture(&m, d.vel * 0.15);
+                    self.rupture(&m, d.vel * DART_SHOVE);
                 }
                 if let (Some(payload), Some(owner)) = (d.payload, owner) {
                     self.pop(payload, owner, tip, d.y, 1.0);
@@ -1220,26 +1125,12 @@ mod tests {
             let (jolt, pull) = (hurt(&shock, 1) - hurt(&plain, 1), hole.players[1].vel.x - plain.players[1].vel.x);
             println!("blocked {blocked}: puffs {} x {:.2}, jolt {jolt:.2} hp, stun {:.3}, pull {pull:.2}, implosion {:.2} hp", toxin.bombs.len(), toxin.bombs[0].damage, shock.players[1].stun, hurt(&hole, 1) - hurt(&plain, 1));
             assert_eq!((toxin.bombs.len(), plain.bombs.len()), (CAPSULE_PUFFS, 0));
-            assert!(if blocked { jolt < 4.0 } else { (6.0..9.0).contains(&jolt) }, "{jolt}");
+            assert!(if blocked { jolt < 4.0 } else { (6.0..10.0).contains(&jolt) }, "{jolt}");
             assert_eq!(shock.players[1].stun, CAPSULE_STUN * if blocked { CAPSULE_BLOCKED } else { 1.0 });
             assert!(pull < -2.0, "{pull}");
         }
         let dose = |hide| hit(Some(Payload::Toxin), hide).bombs[0].damage;
         assert_eq!(dose(&[(Armor, core::f32::consts::PI)]), dose(&[]) * CAPSULE_BLOCKED);
-    }
-
-    #[test]
-    fn a_parried_capsule_comes_back_loaded() {
-        let mut sim = range([&[], &[(Reflexor, core::f32::consts::PI)]]);
-        let me = sim.players[0].pos;
-        let q = &mut sim.players[1];
-        (q.parry, q.was_parrying, q.input.aim_x, q.input.aim_z) = (1.0, true, me.x, me.y);
-        shoot(&mut sim, Some(Payload::Shock));
-        println!("returned: shooter lost {:.2}, stun {:.2}; parrier lost {:.2}", hurt(&sim, 0), sim.players[0].stun, hurt(&sim, 1));
-        assert!(sim.players[0].stun == CAPSULE_STUN && hurt(&sim, 0) > 15.0 && hurt(&sim, 1) == 0.0);
-        assert!(sim.players[1].parry_hit && sim.players[1].parry == 0.0);
-        sim.try_parry(1);
-        assert_eq!(sim.players[1].recovery, 0.0);
     }
 
     #[test]
@@ -1266,95 +1157,101 @@ mod tests {
     }
 
     #[test]
-    fn a_starter_cell_parries_a_frontal_lunge_with_its_bare_nose() {
-        const STARTER: &[(OrganKind, f32)] = &[(Spike, 0.0), (Flagellum, core::f32::consts::PI)];
-        let duel = |press_at: f32, facing: f32, lancer: &[(OrganKind, f32)]| {
-            let mut sim = range([STARTER, lancer]);
-            for (i, at, heading) in [(0, Vec2::ZERO, facing), (1, Vec2::new(6.0, 0.6), core::f32::consts::PI)] {
-                let p = &mut sim.players[i];
-                (p.pos, p.heading) = (at, heading);
-                p.regrow_body();
-            }
-            let gap = |sim: &WorldSim| (sim.players[1].pos - sim.players[0].pos).len();
-            let (mut caught, mut stun, mut closest) = (false, 0.0_f32, f32::MAX);
-            for tick in 0..75 {
-                let parry = sim.players[1].lunge > 0.0 && gap(&sim) < press_at;
-                sim.set_player_input(1, PlayerInput { parry, ..Default::default() });
-                sim.set_player_input(2, PlayerInput { jet: tick < 20, move_z: if caught { 0.0 } else { -1.0 }, ..Default::default() });
-                sim.step(DT);
-                if sim.events.drain(..).any(|e| e.kind == EVENT_PARRY) {
-                    caught = true;
-                    assert!(sim.players[0].parry_hit && sim.players[0].parry == 0.0);
-                }
-                assert_eq!(sim.players[0].recovery, 0.0);
-                stun = stun.max(sim.players[1].stun);
-                closest = closest.min(gap(&sim));
-            }
-            println!("press at {press_at} facing {facing:.2}: caught {caught}, lost {:.2}, attacker stun {stun:.2} lost {:.2}, gap {closest:.2} -> {:.2}", hurt(&sim, 0), hurt(&sim, 1), gap(&sim));
-            (caught, stun, gap(&sim) - closest, sim)
-        };
-        let (caught, stun, thrown, sim) = duel(4.5, 0.0, STARTER);
-        assert!(caught && hurt(&sim, 0) == 0.0, "caught {caught}, lost {}", hurt(&sim, 0));
-        assert!((stun - BARE_PARRY_STUN).abs() < 1.5 * DT && thrown > 1.0, "stunned {stun}, thrown {thrown}");
-        assert!(sim.players[0].riposte > 0.0 && sim.players[0].ledger.parries == 1);
-        assert!(duel(4.5, 0.0, &[(Flagellum, core::f32::consts::PI)]).0, "a blunt lunge must be caught too");
-        let (caught, _, _, sim) = duel(0.0, 0.0, STARTER);
-        assert!(!caught && hurt(&sim, 0) > 4.0, "the same lunge must land when nobody parries: {}", hurt(&sim, 0));
-        let (caught, _, _, sim) = duel(4.5, core::f32::consts::PI, STARTER);
-        assert!(!caught && hurt(&sim, 0) > 0.0 && sim.players[0].parry_cooldown > 0.0, "a turned back guards nothing");
-    }
-
-    #[test]
-    fn a_bare_parry_costs_energy_and_drops_the_coil() {
-        let mut sim = range([&[(Spike, 0.0)], &[]]);
-        let p = &mut sim.players[0];
-        (p.lunge, p.input.parry) = (-0.5, true);
-        sim.try_parry(0);
-        let p = &sim.players[0];
-        assert_eq!((p.lunge, p.parry, p.parry_cooldown, p.max_energy - p.energy), (0.0, BARE_PARRY_WINDOW, BARE_PARRY_RELOAD, PARRY_ENERGY));
-    }
-
-    #[test]
-    fn an_empty_parry_costs_only_its_cooldown() {
-        for (guard, reload) in [(&[][..], BARE_PARRY_RELOAD), (&[(Reflexor, 0.0)][..], PARRY_RELOAD)] {
-            let mut sim = range([guard, &[]]);
-            sim.players[0].input.parry = true;
-            sim.try_parry(0);
-            let p = &sim.players[0];
-            assert!(p.was_parrying && p.parry > 0.0 && p.parry_cooldown == reload);
-            while sim.players[0].was_parrying {
-                sim.players[0].tick_timers(DT);
-                sim.try_parry(0);
-            }
-            assert!(sim.players[0].parry_cooldown > 0.0 && sim.players[0].recovery == 0.0);
-            while sim.players[0].parry_cooldown > 0.0 {
-                sim.try_parry(0);
-                assert_eq!(sim.players[0].parry, 0.0, "a reloading guard must not parry");
-                sim.players[0].tick_timers(DT);
-            }
-            sim.players[0].recovery = 1.0;
-            sim.try_parry(0);
-            assert!(sim.players[0].parry > 0.0, "a ready guard must answer at once, even while recovering");
-        }
-    }
-
-    #[test]
-    fn a_parry_kills_the_burst_and_throws_the_attacker_back() {
+    fn a_held_guard_button_neither_guards_nor_costs_anything() {
         for guard in [&[][..], &[(Reflexor, 0.0)][..]] {
-            let thrown = [6.4, 18.5, 30.0].map(|speed| {
-                let mut sim = range([guard, &[(Spike, 0.0)]]);
-                let a = &mut sim.players[1];
-                a.shove(Vec2::new(-speed * a.body.mass, 0.0));
-                (a.lunge, a.dash_timer, a.burst_speed, a.charge) = (0.28, 0.16, speed, 1.0);
-                sim.repel(0, 1, Vec2::new(1.0, 0.0), speed);
-                let a = &sim.players[1];
-                println!("guard {guard:?}: {speed} u/s in, {:.2} u/s out", a.vel.x);
-                assert_eq!((a.lunge, a.dash_timer, a.burst_speed, a.charge, a.lunge_cooldown), (0.0, 0.0, 0.0, 0.0, BURST_LOCKOUT));
-                assert!(a.was_charging, "a held button must not wind up again after the stun");
-                a.vel.x
-            });
-            assert!(thrown[0] > PARRY_SHOVE && thrown.is_sorted(), "a harder lunge must bounce harder: {thrown:?}");
+            let mut sim = range([guard, &[(Spike, 0.0)]]);
+            let a = &mut sim.players[1];
+            (a.pos, a.heading) = (Vec2::new(1.5, 0.0), core::f32::consts::PI);
+            a.regrow_body();
+            sim.players[0].input.parry = true;
+            let rested = sim.players[0].energy;
+            sim.try_parry(0);
+            sim.catch_blades(0);
+            let p = &sim.players[0];
+            assert_eq!((p.parry, p.parry_cooldown, p.was_parrying, p.energy), (0.0, 0.0, false, rested));
+            assert!(sim.players[1].stun == 0.0 && sim.players[1].vel == Vec2::ZERO && sim.events.is_empty());
         }
+    }
+
+    #[test]
+    fn a_raised_guard_no_longer_turns_a_dart_around() {
+        let mut sim = range([&[], &[(Reflexor, core::f32::consts::PI)]]);
+        sim.players[1].parry = 1.0;
+        shoot(&mut sim, Some(Payload::Shock));
+        assert!(hurt(&sim, 0) == 0.0 && hurt(&sim, 1) > 10.0 && sim.players[1].stun == CAPSULE_STUN, "{} {}", hurt(&sim, 0), hurt(&sim, 1));
+    }
+
+    fn zap(coils: &[(OrganKind, f32)], hide: &[(OrganKind, f32)], apart: f32) -> WorldSim {
+        let mut sim = range([coils, hide]);
+        sim.players[1].pos = Vec2::new(apart, 0.0);
+        sim.players[1].regrow_body();
+        sim.players[0].input = PlayerInput { free_move: true, inhale: true, aim_x: 9.0, ..Default::default() };
+        sim.try_shock(0);
+        sim
+    }
+
+    #[test]
+    fn a_bolt_bites_soft_tissue_and_dies_in_armor_and_bone() {
+        const FACING: f32 = core::f32::consts::PI;
+        for soft in [&[][..], &[(Toxin, FACING)], &[(Shock, FACING)], &[(Needler, FACING)], &[(Flagellum, FACING)], &[(Armor, 0.0)], &[(Spike, 0.0)]] {
+            let sim = zap(&[(Shock, 0.0)], soft, 4.5);
+            println!("{soft:?}: lost {:.2}, stun {:.2}", hurt(&sim, 1), sim.players[1].stun);
+            assert!(hurt(&sim, 1) > 5.0 && sim.players[1].stun == JOLT && sim.arcs.len() == 1, "{soft:?}");
+            assert!(sim.events.iter().all(|e| e.kind != EVENT_BLOCK_CLANG), "{soft:?}");
+        }
+        for hard in [Armor, Spike, Mandible] {
+            let sim = zap(&[(Shock, 0.0)], &[(hard, FACING)], 4.5);
+            assert_eq!((hurt(&sim, 1), sim.players[1].stun, sim.arcs.len()), (0.0, 0.0, 1), "{hard:?}");
+            assert!(sim.events.iter().any(|e| e.kind == EVENT_BLOCK_CLANG), "{hard:?}");
+        }
+    }
+
+    #[test]
+    fn a_bolt_takes_the_nearest_point_of_the_nearest_rival_in_range() {
+        let mut sim = range([&[(Shock, 0.0), (Shock, 1.5)], &[]]);
+        sim.add_player(3, false, 2);
+        for (i, at) in [(1, Vec2::new(0.0, 5.5)), (2, Vec2::new(-4.5, 0.0))] {
+            let p = &mut sim.players[i];
+            (p.pos, p.grace) = (at, 0.0);
+            p.organs.clear();
+            p.recompute_derived();
+            p.regrow_body();
+            p.hp = p.max_hp;
+        }
+        sim.players[0].input.shock = true;
+        sim.try_shock(0);
+        assert!(hurt(&sim, 1) == 0.0 && hurt(&sim, 2) > 14.0 && sim.arcs.len() == 1);
+        let from = sim.players[0].body.nearest_surface(sim.players[2].pos).point;
+        let at = sim.players[2].body.nearest_surface(from).point;
+        assert_eq!((sim.arcs[0].from, sim.arcs[0].to), ([from.x, 0.0, from.y], [at.x, 0.0, at.y]));
+        assert_eq!(hurt(&zap(&[(Shock, 0.0)], &[], 12.0), 1), 0.0, "a rival out of reach is safe");
+    }
+
+    #[test]
+    fn a_plate_beside_the_coil_does_not_disarm_it() {
+        let blow = |coils| hurt(&zap(coils, &[], 4.5), 1);
+        assert_eq!(blow(&[(Shock, 0.0), (Armor, 0.5)]), blow(&[(Shock, 0.0)]));
+    }
+
+    #[test]
+    fn a_needler_fires_deliberate_shots() {
+        let mut sim = dueling([&[(Needler, 0.0)], &[]]);
+        sim.players[0].input = PlayerInput { free_move: true, chirp: true, aim_x: 9.0, ..Default::default() };
+        let rested = sim.players[0].energy;
+        let effort = DART_ENERGY * (0.65 + 0.35 * sim.players[0].organ_power(Needler));
+        let mut shots = Vec::new();
+        for tick in 0..180 {
+            sim.try_darts(0);
+            if !sim.darts.is_empty() {
+                shots.push(tick as f32 * DT);
+                assert!((rested - sim.players[0].energy - effort).abs() < 0.5 && effort > 20.0, "{effort}");
+                sim.players[0].energy = rested;
+                sim.darts.clear();
+            }
+            sim.players[0].tick_timers(DT);
+        }
+        assert_eq!(shots.len(), 3, "{shots:?}");
+        assert!(shots.windows(2).all(|pair| (pair[1] - pair[0] - DART_RELOAD).abs() < 1.5 * DT), "{shots:?}");
     }
 
     fn dueling(organs: [&[(OrganKind, f32)]; 2]) -> WorldSim {
@@ -1365,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn free_move_needler_fires_on_chirp_and_recoil_surfs_faster_than_swimming() {
+    fn free_move_needler_fires_on_chirp_and_its_recoil_boosts_but_never_outruns_a_swimmer() {
         const GUNNER: &[(OrganKind, f32)] = &[(Needler, 0.0), (Flagellum, core::f32::consts::PI)];
         let ride = |heading: f32, trigger: PlayerInput| {
             let mut sim = dueling([GUNNER, &[]]);
@@ -1374,7 +1271,7 @@ mod tests {
             sim.players[0].heading = heading;
             sim.players[0].regrow_body();
             let (mut top, mut shots) = (0.0_f32, 0);
-            for _ in 0..60 {
+            for _ in 0..180 {
                 let aim = sim.players[0].pos + Vec2::from_angle(heading) * 9.0;
                 sim.set_player_input(1, PlayerInput { aim_x: aim.x, aim_z: aim.y, move_x: -1.0, free_move: true, ..trigger });
                 sim.step(DT);
@@ -1384,10 +1281,11 @@ mod tests {
             (top, -sim.players[0].pos.x, shots)
         };
         let (swim, swum, none) = ride(core::f32::consts::PI, PlayerInput::default());
+        let (drift, _, _) = ride(0.0, PlayerInput::default());
         let (surf, surfed, shots) = ride(0.0, PlayerInput { chirp: true, ..Default::default() });
-        println!("swimming {swim:.2} u/s, {swum:.2} u in 1 s; surfing {surf:.2} u/s, {surfed:.2} u with {shots} shots; ratio {:.2}", surf / swim);
-        assert_eq!(none, 0);
-        assert!(shots >= 2 && surf > swim * 1.25 && surf <= SURF_TOP_SPEED + 0.5 && surfed > swum, "{surf} {swim}");
+        println!("in 3 s: swimming {swim:.2} u/s, {swum:.2} u; backing off {drift:.2} u/s; surfing {surf:.2} u/s, {surfed:.2} u with {shots} shots");
+        assert_eq!((none, shots), (0, 3));
+        assert!(surf > drift * 1.25 && surf <= SURF_TOP_SPEED + 0.5 && surfed < swum, "{surf} {drift} {surfed} {swum}");
         assert_eq!(ride(0.0, PlayerInput { shock: true, ..Default::default() }).2, 0, "the lunge button must not fire the needler");
 
         let kick = |free_move: bool, facing: f32| {

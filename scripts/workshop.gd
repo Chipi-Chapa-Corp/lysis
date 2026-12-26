@@ -8,10 +8,8 @@ signal shape_requested(stretch: float)
 signal bout_graft_requested(offer_idx: int, angle_offset: float)
 
 const TURRET := [
-	CreatureVisual.Organ.SPIKE, CreatureVisual.Organ.MANDIBLE, CreatureVisual.Organ.LIMB, CreatureVisual.Organ.SUCKER,
-	CreatureVisual.Organ.NEEDLER, CreatureVisual.Organ.SHOCK, CreatureVisual.Organ.TOXIN, CreatureVisual.Organ.VACUOLE,
-	CreatureVisual.Organ.REFLEXOR, CreatureVisual.Organ.ARMOR, CreatureVisual.Organ.PLASTID, CreatureVisual.Organ.OCELLUS,
-	CreatureVisual.Organ.FLAGELLUM, CreatureVisual.Organ.JET,
+	CreatureVisual.Organ.SPIKE, CreatureVisual.Organ.MANDIBLE, CreatureVisual.Organ.ARMOR, CreatureVisual.Organ.TOXIN,
+	CreatureVisual.Organ.SHOCK, CreatureVisual.Organ.NEEDLER, CreatureVisual.Organ.FLAGELLUM,
 ]
 const STRIDE := CreatureVisual.ORGAN_STRIDE
 const TURRET_CENTER := Vector2(0.5, 0.468)
@@ -81,7 +79,7 @@ func _ready() -> void:
 	visible = false
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
-	for kind: int in TURRET:
+	for kind: int in CreatureVisual.Organ.values():
 		_pods[kind] = Pod.new()
 		_pods[kind].hold(icons, kind)
 		_warmth[kind] = 0.0
@@ -164,7 +162,7 @@ func _pod_radius(kind: int) -> float:
 func _place_pods(delta: float) -> void:
 	var focus := _focus()
 	var partners := _partners(focus)
-	for kind: int in TURRET:
+	for kind: int in _pods:
 		_pods[kind].visible = kind in _shelf()
 	for kind: int in _shelf():
 		var goal := 1.0 if kind == focus else (0.45 if kind in partners else 0.0)
@@ -457,7 +455,7 @@ func _partners(focus: int) -> Array:
 
 
 func _synergies_of(focus: int) -> Array:
-	return range(Lexicon.SYNERGIES.size()).filter(func(synergy: int) -> bool: return not _draft_look and focus in Lexicon.pair(synergy))
+	return range(Lexicon.SYNERGIES.size()).filter(func(synergy: int) -> bool: return not _draft_look and focus in Lexicon.pair(synergy) and Lexicon.pair(synergy).all(TURRET.has))
 
 
 func _draw_threads(focus: int) -> void:

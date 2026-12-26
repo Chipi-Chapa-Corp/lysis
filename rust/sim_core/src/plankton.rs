@@ -1,6 +1,6 @@
-use crate::types::{PickupKind, Vec2};
+use crate::types::{PickupKind, PrimitiveSpecies, Vec2};
 use crate::terrain::ObstacleKind;
-use crate::world::WorldSim;
+use crate::world::{Pickup, WorldSim};
 
 const HOLE_SPAN: f32 = 4.4;
 const LIPID: f32 = 5.0;
@@ -32,6 +32,16 @@ impl Instance {
             1.0, 1.0, 1.0, 1.0,
             self.species, self.phase, self.digest, self.speed,
         ]);
+    }
+}
+
+impl Pickup {
+    fn look(&self) -> f32 {
+        match self.kind {
+            PickupKind::Heal => PrimitiveSpecies::Photocyte as u8 as f32,
+            PickupKind::Flesh => FLESH,
+            PickupKind::Biomass | PickupKind::TornOrgan => LIPID,
+        }
     }
 }
 
@@ -68,7 +78,7 @@ pub fn write_plankton(world: &WorldSim, ahead: f32, out: &mut Vec<f32>) {
                 y: k.y,
                 heading: t_head + i as f32,
                 size: k.size(),
-                species: if k.kind == PickupKind::Flesh { FLESH } else { LIPID },
+                species: k.look(),
                 phase: t_phase + i as f32 * 1.7,
                 digest: k.digest,
                 speed: k.vel.len(),
@@ -152,7 +162,7 @@ pub fn write_meals(world: &WorldSim, peer: i32, limit: usize, out: &mut Vec<f32>
         .filter(|m| m.active && m.captor == peer)
         .map(|m| (m.pos, m.digest, m.radius, m.species as u8 as f32));
     let food = world.pickups.iter().filter(|k| k.active && k.captor == peer).map(|k| {
-        (k.pos, k.digest, k.size(), if k.kind == PickupKind::Flesh { FLESH } else { LIPID })
+        (k.pos, k.digest, k.size(), k.look())
     });
     for (pos, digest, size, species) in prey.chain(food).take(limit) {
         let d = pos - origin;

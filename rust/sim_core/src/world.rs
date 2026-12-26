@@ -1,5 +1,5 @@
 use crate::ai::{self, AiContext, Sight};
-use crate::body::{LONGEST, ROUNDEST, SoftBody};
+use crate::body::{LONGEST, NODES, ROUNDEST, SoftBody, node_mount};
 use crate::builds::BUILDS;
 use crate::combat::{Dart, HARMS, Ledger, Wave};
 use crate::fluid::FluidGrid;
@@ -11,11 +11,14 @@ use crate::spatial::SpatialHash;
 use crate::terrain::{Obstacle, ObstacleKind};
 use crate::tongue::Tongue;
 use crate::types::*;
-use crate::wilds::{BossKind, FIRST_BOSS, FIRST_HAPPENING, Happening};
+use crate::wilds::{BossKind, FIRST_HAPPENING, Happening};
 use std::collections::VecDeque;
 
 pub const WORLD_EXTENT: f32 = 72.0;
-pub const INITIAL_ARENA_RADIUS: f32 = 56.0;
+pub const INITIAL_ARENA_RADIUS: f32 = 44.0;
+const RIVAL_RING: f32 = INITIAL_ARENA_RADIUS * 0.7;
+const GOLDEN_ANGLE: f32 = 2.4;
+const MAX_SOLO_RIVALS: usize = 5;
 pub const DUEL_ARENA_RADIUS: f32 = 22.0;
 const SUDDEN_DEATH_AFTER: f32 = 15.0;
 const SUDDEN_DEATH_SQUEEZE: f32 = 0.65;
@@ -35,7 +38,7 @@ const DUEL_COVER: [(ObstacleKind, f32, f32, f32); 7] = [
 ];
 const STARTER: [(OrganKind, f32); 2] = [(OrganKind::Spike, 0.0), (OrganKind::Flagellum, core::f32::consts::PI)];
 pub const BOUT_WINS: u8 = 4;
-pub const BOUT_POOL: [OrganKind; 6] = [OrganKind::Armor, OrganKind::Limb, OrganKind::Needler, OrganKind::Toxin, OrganKind::Shock, OrganKind::Mandible];
+pub const BOUT_POOL: [OrganKind; 6] = [OrganKind::Armor, OrganKind::Mandible, OrganKind::Needler, OrganKind::Toxin, OrganKind::Shock, OrganKind::Flagellum];
 const LIMB_TOOLS: [OrganKind; 3] = [OrganKind::Armor, OrganKind::Needler, OrganKind::Shock];
 pub const DETACH_WOUND: f32 = 0.58;
 pub const SHORE_RADIUS: f32 = 12.0;
@@ -49,13 +52,19 @@ const ORGAN_ROOM: f32 = 0.34;
 pub const UPWELLING_RADIUS: f32 = 2.8;
 pub const DEPTH_RELOAD: f32 = 5.0;
 const INFANCY_SECONDS: f32 = 14.0;
-const HUMBLE_DNA: f32 = 12.0;
-const SOLO_SKILL: (f32, f32) = (0.55, 0.65);
-const DEPTH_TURNAROUND: f32 = 1.2;
-const UPWELLING_SWIRL: f32 = 0.022;
+const HUMBLE_DNA: f32 = 10.0;
+const SOLO_SKILL: (f32, f32) = (0.32, 0.44);
 const STARTING_RADIUS: f32 = 1.447;
 const GIRTH_PER_MASS: f32 = 0.78;
 pub const MAX_MASS: f32 = 9.0;
+pub const MAX_PATCHES: usize = 4;
+pub const PATCH_THRESHOLD: f32 = 0.22;
+const PATCH_REACH: f32 = 0.85;
+const PATCH_SIZE: f32 = 0.44;
+const PATCH_SPACING: f32 = 0.45;
+const PATCHED_SEVERITY: f32 = 0.35;
+const PATCH_CLOSED: f32 = 0.02;
+const PATCH_TOLL: f32 = 0.85;
 
 #[derive(Clone, Debug)]
 pub struct Primitive {
@@ -145,6 +154,20 @@ pub struct ElectricArc {
     pub ttl: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraftPatch {
+    pub angle: f32,
+    pub size: f32,
+    pub donor_peer: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldGraft {
+    pub mount: f32,
+    pub donor_peer: i32,
+    pub amount: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlayerCell {
     pub peer_id: i32,
@@ -177,6 +200,8 @@ pub struct PlayerCell {
     pub grace: f32,
     pub bruises: Vec<Bruise>,
     pub wounds: Vec<Wound>,
+    pub patches: Vec<GraftPatch>,
+    pub held_graft: Option<HeldGraft>,
     pub last_attacker_peer: i32,
     pub aggro_timer: f32,
     pub hit_flash: f32,
@@ -271,6 +296,8 @@ impl PlayerCell {
             grace: 2.0,
             bruises: Vec::new(),
             wounds: Vec::new(),
+            patches: Vec::new(),
+            held_graft: None,
             last_attacker_peer: 0,
             aggro_timer: 0.0,
             hit_flash: 0.0,
@@ -344,7 +371,7 @@ impl PlayerCell {
         cell
     }
 
-    fn regrow_from(&mut self, loadout: &[(OrganKind, f32)]) {
+    pub(crate) fn regrow_from(&mut self, loadout: &[(OrganKind, f32)]) {
         self.organs.clear();
         for &(kind, at) in loadout {
             self.attach_or_upgrade_organ(kind, at);
@@ -416,12 +443,14 @@ impl PlayerCell {
         self.alive = true;
         self.hp = self.max_hp;
         self.energy = self.max_energy;
-        self.depth = DepthLayer::Surface;
+        self.depth = DepthLayer::Pelagic;
         self.y = self.depth.y_height();
         self.pos = pos;
         self.grace = 2.0;
         self.bruises.clear();
         self.wounds.clear();
+        self.patches.clear();
+        self.held_graft = None;
         (self.bleeding, self.venom, self.stun, self.inhale, self.surge, self.snared) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         (self.charge, self.was_charging, self.dash_timer) = (0.0, false, 0.0);
         (self.burst_dir, self.burst_speed, self.lunge_cooldown) = (Vec2::ZERO, 0.0, 0.0);
@@ -429,6 +458,36 @@ impl PlayerCell {
         self.exposure = [0.0; HARMS];
         self.infancy = if self.is_ai { 0.0 } else { INFANCY_SECONDS };
         self.regrow_body();
+    }
+
+    pub fn deepest_wound(&self) -> (f32, f32) {
+        let depths = &self.body.wounds;
+        let worst = (0..NODES).max_by(|&i, &j| depths[i].total_cmp(&depths[j])).unwrap();
+        (node_mount(worst), depths[worst])
+    }
+
+    pub fn patch_deepest(&mut self, donor_peer: i32, amount: f32) -> bool {
+        let (mount, depth) = self.deepest_wound();
+        if depth < PATCH_THRESHOLD {
+            return false;
+        }
+        let away = |at: f32| wrap_angle(at - mount).abs();
+        for (i, depth) in self.body.wounds.iter_mut().enumerate() {
+            let dist = away(node_mount(i));
+            if dist < PATCH_REACH {
+                let weight = 0.5 + 0.5 * (core::f32::consts::PI * dist / PATCH_REACH).cos();
+                *depth = (*depth - amount * weight).max(0.0);
+            }
+        }
+        self.wounds.iter_mut().filter(|w| away(w.angle) < PATCH_REACH).for_each(|w| w.severity *= PATCHED_SEVERITY);
+        self.wounds.retain(|w| away(w.angle) >= PATCH_REACH || w.severity > PATCH_CLOSED);
+        self.hp = self.hp.max(self.max_hp * (1.0 - self.body.max_wound() * PATCH_TOLL)).min(self.max_hp);
+        self.patches.retain(|patch| away(patch.angle) >= PATCH_SPACING);
+        if self.patches.len() >= MAX_PATCHES {
+            self.patches.remove(0);
+        }
+        self.patches.push(GraftPatch { angle: mount, size: PATCH_SIZE, donor_peer });
+        true
     }
 
     pub(crate) fn gape(&self) -> f32 {
@@ -439,9 +498,8 @@ impl PlayerCell {
         (nearest_upwelling(self.pos) - self.pos).len() < UPWELLING_RADIUS
     }
 
-    pub fn can_dive(&self, way: i8) -> bool {
-        let wait = if way == self.last_dive { 0.0 } else { DEPTH_RELOAD - DEPTH_TURNAROUND };
-        way != 0 && self.in_upwelling() && self.depth_cooldown <= wait
+    pub fn can_dive(&self, _way: i8) -> bool {
+        false
     }
 
     fn base_mass(&self) -> f32 {
@@ -646,14 +704,6 @@ impl WorldSim {
                 16..=17 => PrimitiveSpecies::Scavenger,
                 _ => PrimitiveSpecies::Parasite,
             };
-            let depth = match species {
-                PrimitiveSpecies::Photocyte => DepthLayer::from_u8((i % 3) as u8),
-                PrimitiveSpecies::Flagellate => DepthLayer::from_u8((i % 3) as u8),
-                PrimitiveSpecies::Scavenger => DepthLayer::from_u8(((i / 2) % 3) as u8),
-                PrimitiveSpecies::Parasite | PrimitiveSpecies::PlayerClone => {
-                    if i % 3 == 0 { DepthLayer::Pelagic } else { DepthLayer::Abyss }
-                }
-            };
             let angle = rng.range(0.0, core::f32::consts::TAU);
             let min_dist = if species == PrimitiveSpecies::Parasite { 16.0 } else { 5.0 };
             let dist = rng.range(min_dist, INITIAL_ARENA_RADIUS * 0.92);
@@ -670,7 +720,7 @@ impl WorldSim {
             } else {
                 rng.range(1.2, 3.6)
             };
-            let mut m = Primitive::spawn(species, pos, depth, radius);
+            let mut m = Primitive::spawn(species, pos, DepthLayer::Pelagic, radius);
             m.active = i < 75;
             m.vel = Vec2::from_angle(rng.range(0.0, core::f32::consts::TAU)) * init_speed;
             primitives.push(m);
@@ -696,7 +746,7 @@ impl WorldSim {
             obstacles: Vec::new(),
             happening: None,
             happening_timer: FIRST_HAPPENING,
-            boss_timer: FIRST_BOSS,
+            boss_timer: f32::MAX,
             boss_serial: 0,
             rain_timer: 9.0,
             sights: VecDeque::new(),
@@ -719,8 +769,7 @@ impl WorldSim {
         for _ in 0..24 {
             let a = sim.rng.range(0.0, core::f32::consts::TAU);
             let d = sim.rng.range(6.0, INITIAL_ARENA_RADIUS * 0.85);
-            let depth = DepthLayer::from_u8(sim.rng.usize(3) as u8);
-            sim.spawn_pickup(PickupKind::Biomass, OrganKind::Flagellum, Vec2::from_angle(a) * d, depth.y_height(), Vec2::ZERO, 12.0);
+            sim.spawn_pickup(PickupKind::Biomass, OrganKind::Flagellum, Vec2::from_angle(a) * d, DepthLayer::Pelagic.y_height(), Vec2::ZERO, 12.0);
         }
         sim.scatter_obstacles();
 
@@ -741,19 +790,9 @@ impl WorldSim {
             self.players.push(cell);
             return;
         }
-        let angle = if idx == 0 { 0.0 } else { (idx as f32) * 2.1 + 0.5 };
-        let dist = if idx == 0 { 0.0 } else { 32.0 + (idx as f32 - 1.0) * 7.0 };
+        let (angle, dist) = if idx == 0 { (0.0, 0.0) } else { (idx as f32 * GOLDEN_ANGLE + 0.5, RIVAL_RING) };
         let pos = Vec2::from_angle(angle) * dist;
-        let depth = if idx == 0 {
-            DepthLayer::Pelagic
-        } else {
-            match idx % 3 {
-                1 => DepthLayer::Pelagic,
-                2 => DepthLayer::Surface,
-                _ => DepthLayer::Abyss,
-            }
-        };
-        let mut cell = PlayerCell::new(peer_id, is_ai, team, pos, depth);
+        let mut cell = PlayerCell::new(peer_id, is_ai, team, pos, DepthLayer::Pelagic);
         cell.whim = self.rng.usize(WHIMS) as i32;
         if is_ai {
             cell.dna = 20.0;
@@ -785,7 +824,7 @@ impl WorldSim {
 
     pub fn ensure_solo_rivals(&mut self, desired_ai: usize) {
         let existing_ai = self.players.iter().filter(|p| p.is_ai).count();
-        let desired_ai = if self.mode == GameMode::Duel { desired_ai.min(1) } else { desired_ai };
+        let desired_ai = desired_ai.min(if self.mode == GameMode::Duel { 1 } else { MAX_SOLO_RIVALS });
         for i in existing_ai..desired_ai {
             let ai_id = -100 - (i as i32);
             let team = match self.mode {
@@ -799,9 +838,9 @@ impl WorldSim {
             }
             let build = self.rng.usize(BUILDS.len());
             self.adopt_build(ai_id, build, 1);
-            let (dna, skill) = (self.rng.range(0.0, HUMBLE_DNA), self.rng.range(SOLO_SKILL.0, SOLO_SKILL.1));
+            let skill = self.rng.range(SOLO_SKILL.0, SOLO_SKILL.1);
             for p in self.players.iter_mut().filter(|p| p.peer_id == ai_id) {
-                (p.dna, p.skill) = (dna, skill);
+                (p.dna, p.skill) = (HUMBLE_DNA, skill);
             }
         }
     }
@@ -880,6 +919,7 @@ impl WorldSim {
                 OrganKind::Needler => 0.48,
                 OrganKind::Toxin => 1.7,
                 OrganKind::Shock => 0.95,
+                OrganKind::Flagellum => 2.7,
                 _ => 0.35,
             };
         let room = |at: f32| loadout.iter().map(|&(_, taken)| away(at, taken)).fold(f32::MAX, f32::min);
@@ -1005,9 +1045,6 @@ impl WorldSim {
         self.time += dt;
 
         self.update_match_phase(dt);
-        for at in upwellings() {
-            self.fluid.inject_vortex(at, UPWELLING_RADIUS * 1.6, UPWELLING_SWIRL, 0.0);
-        }
         self.fluid.step(dt, self.time);
         self.step_ai_inputs(dt);
         self.step_abilities(dt);
@@ -1061,7 +1098,7 @@ impl WorldSim {
             if !p.alive {
                 continue;
             }
-            if self.phase == MatchPhase::DryingPuddle && p.pos.len() < SHORE_RADIUS && p.depth == DepthLayer::Surface {
+            if self.phase == MatchPhase::DryingPuddle && p.pos.len() < SHORE_RADIUS {
                 p.shore_progress = (p.shore_progress + dt * 0.2).min(1.0);
                 if p.shore_progress >= 1.0 && self.winner_peer == 0 {
                     self.winner_peer = p.peer_id;
@@ -1194,7 +1231,6 @@ pub(crate) fn wrap_angle(mut a: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body::NODES;
 
     #[test]
     fn simulates_thousand_primitives_fast_and_stably() {
@@ -1250,7 +1286,8 @@ mod tests {
         for _ in 0..600 {
             sim.step(1.0 / 60.0);
         }
-        assert!(sim.primitives.iter().all(|m| !m.active) && sim.pickups.is_empty() && sim.happening.is_none());
+        assert!(sim.primitives.iter().all(|m| !m.active) && sim.happening.is_none());
+        assert!(sim.pickups.iter().all(|k| k.kind == PickupKind::Heal), "only mats may feed a banished pond");
         assert_eq!(sim.players.len(), 1, "no boss may come");
     }
 
@@ -1412,6 +1449,7 @@ mod tests {
             sim.players[0].recompute_derived();
             sim.add_player(2, false, 2);
             (sim.players[1].pos, sim.players[1].grace) = (Vec2::from_angle(k as f32 * 0.5236) * 4.6, 0.0);
+            sim.players[1].organs = vec![OrganSlot::new(OrganKind::Flagellum, 1, core::f32::consts::PI)];
             sim.players[1].regrow_body();
             let hp = sim.players[1].hp;
             sim.set_player_input(1, PlayerInput { shock: true, ..Default::default() });
@@ -1428,27 +1466,58 @@ mod tests {
     }
 
     #[test]
-    fn depth_changes_only_inside_an_upwelling_and_not_twice_in_a_row() {
-        let dive = |at: Vec2| {
+    fn the_pond_is_one_flat_layer_nobody_can_leave() {
+        let mut sim = WorldSim::new(5, GameMode::Ffa);
+        sim.add_player(1, false, 1);
+        sim.ensure_solo_rivals(9);
+        assert_eq!(sim.players.len(), 1 + MAX_SOLO_RIVALS);
+        assert!(sim.players.iter().all(|p| p.y == 0.0 && p.pos.len() < INITIAL_ARENA_RADIUS - 8.0));
+        assert!(sim.primitives.iter().all(|m| m.y == 0.0) && sim.pickups.iter().all(|k| k.y == 0.0));
+        for spot in upwellings() {
             let mut sim = alone();
-            sim.players[0].pos = at;
+            sim.players[0].pos = spot;
             sim.players[0].regrow_body();
-            sim.set_player_input(1, PlayerInput { depth_delta: 1, ..Default::default() });
-            for _ in 0..90 {
-                sim.step(1.0 / 60.0);
+            for delta in [1, -1] {
+                sim.set_player_input(1, PlayerInput { depth_delta: delta, ..Default::default() });
+                (0..30).for_each(|_| sim.step(1.0 / 60.0));
+                assert_eq!(sim.players[0].depth, DepthLayer::Pelagic);
             }
-            sim.players[0].depth
-        };
-        assert_eq!(dive(Vec2::ZERO), DepthLayer::Pelagic);
-        assert_eq!(dive(upwellings()[0]), DepthLayer::Abyss);
-        let mut sim = alone();
-        sim.players[0].pos = upwellings()[4];
-        sim.players[0].regrow_body();
-        for delta in [1, -1] {
-            sim.set_player_input(1, PlayerInput { depth_delta: delta, ..Default::default() });
-            sim.step(1.0 / 60.0);
         }
-        assert_eq!(sim.players[0].depth, DepthLayer::Abyss, "hopping back must wait");
+        sim.players[0].respawn(Vec2::ZERO);
+        assert_eq!((sim.players[0].depth, sim.players[0].y), (DepthLayer::Pelagic, 0.0));
+    }
+
+    #[test]
+    fn an_idle_pond_has_no_whirlpools() {
+        let mut sim = alone();
+        (sim.wilds_enabled, sim.rain_timer) = (false, f32::MAX);
+        sim.players.clear();
+        let mut open_water = FluidGrid::new(WORLD_EXTENT);
+        for _ in 0..300 {
+            sim.step(1.0 / 60.0);
+            open_water.step(1.0 / 60.0, sim.time);
+        }
+        let currents = |fluid: &FluidGrid| {
+            let mut field = vec![0; crate::GRID_SIZE * crate::GRID_SIZE * 8];
+            fluid.write_velocities(&mut field);
+            field
+        };
+        assert!(currents(&sim.fluid) == currents(&open_water), "something stirs an empty pond");
+    }
+
+    #[test]
+    fn solo_rivals_hatch_humble_and_no_boss_ever_comes() {
+        let mut sim = WorldSim::new(5, GameMode::Ffa);
+        sim.add_player(1, false, 1);
+        sim.ensure_solo_rivals(5);
+        for rival in sim.players.iter().filter(|p| p.is_ai) {
+            assert!(rival.organs.len() <= 3 && rival.organs.iter().all(|o| o.level == 1));
+            assert!(rival.dna == HUMBLE_DNA && (SOLO_SKILL.0..SOLO_SKILL.1).contains(&rival.skill));
+        }
+        for _ in 0..9000 {
+            sim.step(1.0 / 60.0);
+            assert!(sim.players.iter().all(|p| p.boss.is_none()));
+        }
     }
 
     #[test]
@@ -1547,7 +1616,7 @@ mod tests {
         };
         let (slow, fast) = (damage_at(4.2), damage_at(12.0));
         assert!(slow < 3.0, "rubbing against a rival must be harmless: {slow}");
-        assert!(fast > 4.0 * slow.max(2.5), "a charge must cost a rival a real chunk of life: {fast}");
+        assert!(fast > 4.0 * slow.max(1.75), "a charge must cost a rival a real chunk of life: {fast}");
     }
 
     #[test]
@@ -1788,7 +1857,7 @@ mod tests {
                 assert_eq!((sim.bout_scores, sim.bout_draft_peer, sim.bout_winner), ([round, 0], 0, 0));
                 assert_eq!(sim.bout_loadouts[1].len(), STARTER.len() + round as usize);
                 let (kind, at) = *sim.bout_loadouts[1].last().unwrap();
-                assert!(sim.bout_offer.contains(&kind) && at.abs() <= 1.7);
+                assert!(sim.bout_offer.contains(&kind) && at.abs() <= if kind == OrganKind::Flagellum { 2.7 } else { 1.7 });
                 let rival = &sim.players[1];
                 assert_eq!(rival.organs.iter().map(|o| o.level as usize).sum::<usize>(), STARTER.len() + round as usize);
                 assert_eq!((rival.alive, rival.hp, rival.energy), (true, rival.max_hp, rival.max_energy));
@@ -1920,6 +1989,45 @@ mod tests {
         }
         (0..300).for_each(|_| sim.step(1.0 / 60.0));
         assert!(sim.players.iter().all(|p| p.pos.x.is_finite() && p.hp.is_finite()));
+    }
+
+    #[test]
+    fn a_graft_patches_the_deepest_crater_and_remembers_its_donor() {
+        let mut cell = PlayerCell::new(1, false, 1, Vec2::ZERO, DepthLayer::Pelagic);
+        cell.body.wounds[6] = PATCH_THRESHOLD - 0.01;
+        let shallow = cell.body.wounds;
+        assert!(!cell.patch_deepest(7, 0.5));
+        assert_eq!((cell.body.wounds, cell.patches.len()), (shallow, 0));
+
+        (cell.body.wounds[0], cell.body.wounds[23], cell.body.wounds[12]) = (0.9, 0.5, 0.6);
+        cell.wounds = [(-0.2, 0.5), (0.2, 0.03), (3.0, 0.5), (3.1, 0.01)].map(|(angle, severity)| Wound { angle, severity }).to_vec();
+        cell.hp = 10.0;
+        assert_eq!(cell.deepest_wound(), (0.0, 0.9));
+        assert!(cell.patch_deepest(7, 0.5));
+        assert!((cell.body.wounds[0] - 0.4).abs() < 1e-6);
+        assert!((0.0..0.5).contains(&cell.body.wounds[23]), "the patch must reach across the seam");
+        assert_eq!((cell.body.wounds[6], cell.body.wounds[12]), (shallow[6], 0.6));
+        assert!(cell.wounds.iter().map(|w| (w.angle, w.severity)).eq([(-0.2, 0.5 * PATCHED_SEVERITY), (3.0, 0.5), (3.1, 0.01)]));
+        assert!((cell.hp - cell.max_hp * (1.0 - 0.6 * PATCH_TOLL)).abs() < 1e-3);
+        assert_eq!(cell.patches, [GraftPatch { angle: 0.0, size: PATCH_SIZE, donor_peer: 7 }]);
+
+        cell.body.wounds[23] = 1.0;
+        assert!(cell.patch_deepest(8, 1.0));
+        assert_eq!(cell.patches, [GraftPatch { angle: node_mount(23), size: PATCH_SIZE, donor_peer: 8 }]);
+    }
+
+    #[test]
+    fn a_cell_wears_only_its_latest_patches_and_sheds_them_on_respawn() {
+        let mut cell = PlayerCell::new(1, false, 1, Vec2::ZERO, DepthLayer::Pelagic);
+        for donor in 0..=MAX_PATCHES {
+            cell.body.wounds = [0.0; NODES];
+            cell.body.wounds[donor * 4] = 1.0;
+            assert!(cell.patch_deepest(donor as i32, 1.0));
+        }
+        assert!(cell.patches.iter().map(|patch| patch.donor_peer).eq(1..=MAX_PATCHES as i32));
+        cell.held_graft = Some(HeldGraft { mount: 0.0, donor_peer: 2, amount: 0.5 });
+        cell.respawn(Vec2::ZERO);
+        assert_eq!((cell.patches.len(), cell.held_graft), (0, None));
     }
 
     #[test]

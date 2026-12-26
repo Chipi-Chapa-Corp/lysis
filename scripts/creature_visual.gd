@@ -48,6 +48,14 @@ const TORSO_MARGIN := Vector3(0.06, 0.56, 0.06)
 const PARRY_SECONDS := 0.34
 const INHALE_SECONDS := 1.1
 const RIVAL_COATS := 5
+const MAX_PATCHES := 4
+const GRAFT_HEADER := 3
+const PATCH_STRIDE := 3
+const CHUNK_RADIUS := 0.24
+const CHUNK_GAP := 0.36
+const CHUNK_HEIGHT := 0.08
+const CHUNK_GLOW := 2.6
+const CHUNK_BLEND := 0.35
 const FINISHABLE := 0.25
 const FINISH_BLUR := 0.02
 const CORE_BARED := Vector2(0.65, 0.95)
@@ -142,7 +150,7 @@ const PROW_ARC := 0.5
 const PROW_SPAN := Vector2(5.0, 3.6)
 const PROW_CODE := """
 shader_type spatial;
-render_mode unshaded, cull_disabled, blend_premul_alpha, depth_draw_never, depth_test_disabled, shadows_disabled, fog_disabled;
+render_mode unshaded, cull_disabled, blend_premul_alpha, depth_draw_never, shadows_disabled, fog_disabled;
 
 #include "res://shaders/ocean.gdshaderinc"
 """ + FOAM_CODE + """
@@ -267,7 +275,7 @@ void vertex() {
 	vec2 across = vec2(-along.y, along.x) / max(length(along), 0.0001);
 	float spread = mix(0.74, 0.56, blade) * pow(1.0 - age, mix(0.42, 0.55, blade));
 	vec2 off = across * (UV.y * 2.0 - 1.0) * girth * spread;
-	VERTEX = course(f) + vec3(off.x, -0.12, off.y);
+	VERTEX = course(f) + vec3(off.x, -0.08, off.y);
 	world = VERTEX;
 }
 
@@ -317,6 +325,8 @@ static var _cilia_mesh: ArrayMesh
 static var _brace_mesh: ArrayMesh
 static var _prow_mesh: PlaneMesh
 static var _wake_mesh: ArrayMesh
+static var _chunk_mesh: SphereMesh
+static var _chunk_sheen: GradientTexture2D
 static var _overlay_shaders: Dictionary[String, Shader] = {}
 static var _rest_outlines := PackedVector2Array()
 
@@ -402,6 +412,11 @@ var _arm_joints := PackedVector2Array()
 var _arm_balls := PackedVector3Array()
 var _coil_buf := PackedVector4Array()
 var _bite_buf := PackedVector3Array()
+var _patch_pos := PackedVector3Array()
+var _patch_plasma := PackedVector3Array()
+var _patch_membrane := PackedVector3Array()
+var _last_patch_key: int = -1
+var _held_chunk: MeshInstance3D
 var _strand_pts := PackedVector2Array()
 var _ring_img := Image.create_empty(NODES, 2, false, Image.FORMAT_RGF)
 var _ring_tex: ImageTexture
@@ -441,6 +456,9 @@ func setup(coat: int, seed_value: float) -> void:
 	_arm_balls.resize(ARMS)
 	_coil_buf.resize(COILS)
 	_bite_buf.resize(GASHES)
+	_patch_pos.resize(MAX_PATCHES)
+	_patch_plasma.resize(MAX_PATCHES)
+	_patch_membrane.resize(MAX_PATCHES)
 	_strand_pts.resize(TAIL_POINTS)
 	_ring_tex = ImageTexture.create_from_image(_ring_img)
 	_material.set_shader_parameter("ring_tex", _ring_tex)
@@ -449,8 +467,36 @@ func setup(coat: int, seed_value: float) -> void:
 	if not solo:
 		_grow_cilia()
 		_grow_overlays()
+		_held_chunk = _make_chunk()
 		_aura = Aura.new(seed_value)
 		add_child(_aura)
+
+
+func _make_chunk() -> MeshInstance3D:
+	if _chunk_mesh == null:
+		_chunk_mesh = SphereMesh.new()
+		_chunk_mesh.radius = CHUNK_RADIUS
+		_chunk_mesh.height = CHUNK_RADIUS * 2.0
+		_chunk_mesh.radial_segments = 12
+		_chunk_mesh.rings = 6
+		var falloff := Gradient.new()
+		falloff.offsets = PackedFloat32Array([0.0, 0.10, 0.20, 0.36, 0.50])
+		falloff.colors = PackedColorArray([Color.WHITE, Color(0.92, 0.92, 0.92), Color(0.58, 0.58, 0.58), Color(0.40, 0.40, 0.40), Color(0.16, 0.16, 0.16)])
+		_chunk_sheen = GradientTexture2D.new()
+		_chunk_sheen.gradient = falloff
+		_chunk_sheen.fill_to = Vector2(0.0, 1.0)
+	var material := StandardMaterial3D.new()
+	material.roughness = 0.25
+	material.emission_enabled = true
+	material.emission_energy_multiplier = CHUNK_GLOW
+	material.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+	material.emission_texture = _chunk_sheen
+	var chunk := MeshInstance3D.new()
+	chunk.mesh = _chunk_mesh
+	chunk.material_override = material
+	chunk.visible = false
+	add_child(chunk)
+	return chunk
 
 
 func _make_hull(material: ShaderMaterial) -> MeshInstance3D:
@@ -479,6 +525,10 @@ func plasma_color() -> Color:
 
 func membrane_color() -> Color:
 	return _coat["membrane"]
+
+
+static func coat_for_peer(peer_id: int, local_peer_id: int) -> Dictionary:
+	return COATS[0] if peer_id == local_peer_id else COATS[(1 + absi(peer_id) % RIVAL_COATS) % COATS.size()]
 
 
 static func rest_outline(mount: float) -> Vector2:
@@ -837,6 +887,46 @@ func apply_wounds(buffer: PackedFloat32Array) -> void:
 	_last_bites = count
 	_material.set_shader_parameter("bites", count)
 	_material.set_shader_parameter("bite", _bite_buf)
+
+
+func apply_grafts(buffer: PackedFloat32Array, local_peer_id: int) -> void:
+	_held_chunk.visible = buffer.size() >= GRAFT_HEADER and buffer[2] > 0.5
+	if _held_chunk.visible:
+		_hold_chunk(buffer[0], coat_for_peer(int(buffer[1]), local_peer_id))
+	_sync_patches(buffer.slice(GRAFT_HEADER), local_peer_id)
+
+
+func _hold_chunk(mount: float, donor_coat: Dictionary) -> void:
+	var tip := rest_outline(mount) + rest_normal(mount) * CHUNK_GAP
+	_held_chunk.position = Vector3(tip.x * stretch, CHUNK_HEIGHT, tip.y / stretch)
+	_held_chunk.scale = Vector3.ONE * (1.0 + 0.08 * sin(Time.get_ticks_msec() * 0.008))
+	var material: StandardMaterial3D = _held_chunk.material_override
+	material.albedo_color = donor_coat["membrane"]
+	material.emission = donor_coat["plasma"].lerp(donor_coat["membrane"], CHUNK_BLEND)
+
+
+func _sync_patches(grafts: PackedFloat32Array, local_peer_id: int) -> void:
+	var key := hash(grafts)
+	if key == _last_patch_key:
+		return
+	_last_patch_key = key
+	var count := mini(grafts.size() / PATCH_STRIDE, MAX_PATCHES)
+	for i in count:
+		var base := i * PATCH_STRIDE
+		var anchor := rest_outline(grafts[base])
+		var donor_coat := coat_for_peer(int(grafts[base + 2]), local_peer_id)
+		_patch_pos[i] = Vector3(anchor.x, anchor.y, grafts[base + 1])
+		_patch_plasma[i] = _linear_rgb(donor_coat["plasma"])
+		_patch_membrane[i] = _linear_rgb(donor_coat["membrane"])
+	_material.set_shader_parameter("patches", count)
+	_material.set_shader_parameter("patch_pos", _patch_pos)
+	_material.set_shader_parameter("patch_plasma", _patch_plasma)
+	_material.set_shader_parameter("patch_membrane", _patch_membrane)
+
+
+static func _linear_rgb(color: Color) -> Vector3:
+	var linear := color.srgb_to_linear()
+	return Vector3(linear.r, linear.g, linear.b)
 
 
 func _room_beside_stalks(mouth: Vector2, heart: Vector2) -> float:
@@ -1251,12 +1341,12 @@ func _grow_overlays() -> void:
 		_wake_mesh = _build_wake_mesh()
 		_prow_mesh = PlaneMesh.new()
 		_prow_mesh.size = PROW_SPAN
-		_prow_mesh.center_offset = Vector3(PROW_SPAN.x * 0.5 - HALF_LENGTH, 0.0, 0.0)
-	_brace = _overlay(_brace_mesh, BRACE_CODE, 2)
-	_prow = _overlay(_prow_mesh, PROW_CODE, 2)
+		_prow_mesh.center_offset = Vector3(PROW_SPAN.x * 0.5 - HALF_LENGTH, -0.08, 0.0)
+	_brace = _overlay(_brace_mesh, BRACE_CODE, -1)
+	_prow = _overlay(_prow_mesh, PROW_CODE, -2)
 	_prow.material_override.set_shader_parameter(&"guard_arc", BRACE_ARC)
 	_prow.material_override.set_shader_parameter(&"guard_gap", BRACE_GAP)
-	_wake = _overlay(_wake_mesh, WAKE_CODE, -1)
+	_wake = _overlay(_wake_mesh, WAKE_CODE, -2)
 	_wake.top_level = true
 	_wake.extra_cull_margin = 16384.0
 	_trail.resize(WAKE_KNOTS)

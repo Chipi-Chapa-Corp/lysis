@@ -33,6 +33,10 @@ uniform float health = 1.0;
 uniform float decay = 0.0;
 uniform vec3 bite[8];
 uniform int bites = 0;
+uniform vec3 patch_pos[4];
+uniform vec3 patch_plasma[4];
+uniform vec3 patch_membrane[4];
+uniform int patches = 0;
 uniform float hurt = 0.0;
 uniform float gape = 0.0;
 uniform float lysis = 0.0;
@@ -549,6 +553,20 @@ float arm_heat(vec3 p) {
 	return warm;
 }
 
+void apply_patch(vec3 q, float fine, inout vec3 p_col, inout vec3 m_col, out float seam, out float patch_inside) {
+	seam = 0.0;
+	patch_inside = 0.0;
+	for (int i = 0; i < patches; i++) {
+		float d = length(q.xz - patch_pos[i].xy) - patch_pos[i].z + (fine - 0.5) * 0.16;
+		float inside = smoothstep(0.05, -0.05, d);
+		float ridge = exp(-280.0 * d * d);
+		p_col = mix(p_col, patch_plasma[i], inside);
+		m_col = mix(m_col, patch_membrane[i], inside);
+		seam = max(seam, ridge);
+		patch_inside = max(patch_inside, inside);
+	}
+}
+
 void fragment() {
 	vec3 dir = normalize(local_point - local_eye);
 	float pixel = 1.25 * length(vec2(dFdx(dir.x), dFdy(dir.z)) + vec2(dFdy(dir.y), dFdx(dir.y)) * 0.3);
@@ -672,7 +690,14 @@ void fragment() {
 	}
 
 	float beat = (0.85 + 0.15 * sin(TIME * 1.6 + seed * 7.0)) * mix(0.35, 1.0, health) * mix(1.0, 0.3, step(0.01, stun));
-	float fine = !pure_film || lip > 0.01 ? grain(q * 1.7 + seed * 2.0) : 0.5;
+	float fine = !pure_film || lip > 0.01 || patches > 0 ? grain(q * 1.7 + seed * 2.0) : 0.5;
+	vec3 cell_plasma = plasma;
+	vec3 cell_membrane = membrane;
+	float patch_seam = 0.0;
+	float patch_inside = 0.0;
+	if (patches > 0) {
+		apply_patch(q, fine, cell_plasma, cell_membrane, patch_seam, patch_inside);
+	}
 	vec3 color = vec3(0.0);
 	float alpha = 1.0;
 	if (!pure_film) {
@@ -686,16 +711,16 @@ void fragment() {
 	if (!pure_film) {
 		float micro = grain(q * 4.3);
 		float pores = cells(q * 1.05 + seed);
-		vec3 glass = mix(plasma, membrane, 0.30) * mix(0.16, 0.70, smoothstep(0.32, 0.68, fine));
+		vec3 glass = mix(cell_plasma, cell_membrane, 0.30) * mix(0.16, 0.70, smoothstep(0.32, 0.68, fine));
 		glass = mix(glass * 0.18, glass, smoothstep(0.07, 0.17, pores));
-		glass = mix(glass, membrane * 0.60, clamp(s.bone * 2.2, 0.0, 1.0));
+		glass = mix(glass, cell_membrane * 0.60, clamp(s.bone * 2.2, 0.0, 1.0));
 		vec3 horn = mix(plasma * 0.35, vec3(0.62, 0.54, 0.40), smoothstep(0.35, 0.95, s.bone + (fine - 0.5) * 0.6)) * mix(0.7, 1.1, micro);
-		vec3 meat = mix(plasma * 0.7, mix(plasma, ember, 0.35), smoothstep(0.35, 0.65, fine)) * mix(0.8, 1.15, micro);
+		vec3 meat = mix(cell_plasma * 0.7, mix(cell_plasma, ember, 0.35), smoothstep(0.35, 0.65, fine)) * mix(0.8, 1.15, micro);
 
 		vec3 albedo = (glass * s.shell + meat * s.flesh + horn * s.bone) / total;
 		float rough = mix(0.30, 0.20, s.flesh);
 		float f0 = 0.05;
-		vec3 through = meat * 0.35 * s.flesh + plasma * 0.22 * s.shell + membrane * 0.05 * s.bone;
+		vec3 through = meat * 0.35 * s.flesh + cell_plasma * 0.22 * s.shell + cell_membrane * 0.05 * s.bone;
 		vec3 glow = vec3(0.0);
 
 		if (s.sac > 0.05) {
@@ -783,10 +808,15 @@ void fragment() {
 		vec3 day = (SUN_COLOR * (0.50 + 0.45 * caust) * mix(0.45, 1.0, shadow) + SKY_COLOR) * 0.62;
 		vec3 wet = wet_spec(world, wn, wv, shadow, caust) * 0.075;
 		float skin = 0.05 + 0.80 * pow(edge, 2.6);
-		vec3 rind = membrane * day * (0.20 + 0.55 * pow(edge, 1.6)) + vec3(0.03, 0.12, 0.13) * edge;
-		rind = mix(rind, mix(CLOT, plasma, 0.35 + 0.65 * fine) * day * 0.22, lip);
+		vec3 rind = cell_membrane * day * (0.20 + 0.55 * pow(edge, 1.6)) + vec3(0.03, 0.12, 0.13) * edge;
+		rind = mix(rind, mix(CLOT, cell_plasma, 0.35 + 0.65 * fine) * day * 0.22, lip);
 		skin = mix(mix(skin, 0.90, lip), 0.42, cut);
-		rind = mix(rind, plasma * day * 0.55 * ao * ao, cut);
+		rind = mix(rind, cell_plasma * day * 0.55 * ao * ao, cut);
+		if (patches > 0) {
+			rind = mix(rind, CLOT * day * 0.35, patch_seam * 0.65);
+			skin = mix(skin, 0.90, patch_seam * 0.65);
+			gel.rgb = mix(mix(gel.rgb, cell_plasma * 0.85, patch_inside * 0.55), CLOT * 0.35, patch_seam * 0.65);
+		}
 		gel.rgb *= mix(1.0, 0.35 + 0.65 * ao, cut);
 		wet *= (1.0 + 1.2 * lip - 0.7 * cut) * (1.0 - 0.8 * lurking);
 		vec3 premult = rind * skin + gel.rgb * day * (1.0 - skin) + wet;

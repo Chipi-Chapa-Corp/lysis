@@ -8,7 +8,7 @@ const LIGHT_HITSTOP := 0.0333
 const HITSTOP_PER_STRENGTH := 0.078
 const HITSTOP_LIMIT := 0.1333
 const PERSONAL_SPACE := 3.4
-const DUEL_REACH := 14.0
+const IMPACT_REACH := 14.0
 const KILL_VIEW := 12.0
 const KILL_TEMPO := 0.22
 const FINISHER_TEMPO := 0.12
@@ -30,12 +30,10 @@ const EMBER := Color(1.0, 0.45, 0.12)
 const SILT := Color(0.40, 0.29, 0.16)
 const PEBBLE := Color(0.46, 0.42, 0.34)
 const GLASS := Color(0.80, 0.70, 0.42)
-const ONE_SHOT := Press.MITOSIS | Press.TETHER | Press.CHIRP | Press.ABSORB
-const DUEL := 3
-const MUTED_IN_DUEL: Array[Key] = [KEY_TAB, KEY_C, KEY_Q, KEY_E, KEY_M, KEY_G]
+const ONE_SHOT := Press.MITOSIS | Press.TETHER | Press.ABSORB
 
 enum Debris { GOO, BUBBLE, SHARD, ICHOR }
-enum Press { JET = 1, SHOCK = 2, BOMB = 4, MITOSIS = 8, TETHER = 16, COCOON = 32, CHIRP = 64, PARRY = 128, INHALE = 256, ABSORB = 512, FREE_MOVE = 1024 }
+enum Press { JET = 1, SHOCK = 2, BOMB = 4, MITOSIS = 8, TETHER = 16, COCOON = 32, CHIRP = 64, INHALE = 256, ABSORB = 512, FREE_MOVE = 1024 }
 
 var _sim: Node
 var _till: Node
@@ -47,10 +45,12 @@ var _demo: DemoDriver = null
 var _cells: Dictionary[int, CreatureVisual] = {}
 
 var _local_peer_id: int = 1
-var _cocoon_open: bool = false
-var _bout: PackedInt32Array
-var _bout_draft_open: bool = false
-var _depth_delta_queued: int = 0
+var _cocoon_open: bool = false:
+	set(open):
+		if open == _cocoon_open:
+			return
+		_cocoon_open = open
+		_hold_cursor()
 var _queued: int = 0
 var _snap_timer: float = 0.0
 var _input_timer: float = 0.0
@@ -73,7 +73,6 @@ func _ready() -> void:
 
 	_ocean = Ocean.new()
 	add_child(_ocean)
-	_ocean.open_upwellings(_sim.call("get_upwellings"))
 	_lightning = Lightning.new()
 	add_child(_lightning)
 	_sfx = SfxSynth.new()
@@ -88,7 +87,6 @@ func _ready() -> void:
 	_hud.workshop.organ_move_requested.connect(_on_organ_move_requested)
 	_hud.workshop.organ_remove_requested.connect(_on_organ_remove_requested)
 	_hud.workshop.shape_requested.connect(_on_shape_requested)
-	_hud.workshop.bout_graft_requested.connect(_on_bout_graft_requested)
 	_hud.workshop.quote = _quote
 	_open_till()
 	canvas.add_child(_hud)
@@ -106,10 +104,24 @@ func _ready() -> void:
 				_sim.call("add_player", _seat(pid), false, team)
 				idx += 1
 		if NetworkManager.is_solo_session or multiplayer.get_peers().is_empty():
-			_sim.call("ensure_solo_rivals", 1 if _dueling() else 3)
+			_sim.call("ensure_solo_rivals", 3)
 
 		NetworkManager.player_joined.connect(_on_player_joined)
 		NetworkManager.player_left.connect(_on_player_left)
+	_hold_cursor()
+
+
+func _notification(what: int) -> void:
+	if what in [NOTIFICATION_APPLICATION_FOCUS_IN, NOTIFICATION_WM_WINDOW_FOCUS_IN]:
+		_hold_cursor()
+
+
+func _exit_tree() -> void:
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+
+
+func _hold_cursor() -> void:
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE if _cocoon_open else Input.MOUSE_MODE_CONFINED)
 
 
 func _open_till() -> void:
@@ -146,10 +158,6 @@ func _alone() -> bool:
 	return NetworkManager.is_solo_session or not multiplayer.has_multiplayer_peer() or multiplayer.get_peers().is_empty()
 
 
-func _dueling() -> bool:
-	return NetworkManager.selected_game_mode == DUEL
-
-
 func _on_player_joined(peer_id: int) -> void:
 	if not _is_authoritative():
 		return
@@ -167,64 +175,30 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event.is_action_pressed("ui_cancel"):
 		if _cocoon_open:
 			_cocoon_open = false
+		elif Input.mouse_mode == Input.MOUSE_MODE_CONFINED:
+			Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 		else:
 			NetworkManager.leave_lobby()
-	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT and event.pressed and _dueling():
-		_queued |= Press.PARRY
-	elif event is InputEventKey and event.pressed and not event.echo and not (_dueling() and event.keycode in MUTED_IN_DUEL):
+	elif event is InputEventMouseButton and event.pressed:
+		_hold_cursor()
+		if not _cocoon_open and event.button_index == MOUSE_BUTTON_RIGHT:
+			_queued |= Press.TETHER
+	elif event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
-			KEY_R:
-				if _dueling() and _is_authoritative():
-					_rematch()
-			KEY_Q:
-				_queue_depth(-1)
-			KEY_E:
-				_queue_depth(1)
 			KEY_M:
 				_queued |= Press.MITOSIS
 			KEY_F:
 				_queued |= Press.TETHER
 			KEY_TAB, KEY_C:
 				_cocoon_open = not _cocoon_open
-			KEY_V:
-				_queued |= Press.CHIRP
 			KEY_G:
 				_queued |= Press.ABSORB
 			KEY_S:
 				if _cocoon_open:
 					_hud.workshop.symmetry_enabled = not _hud.workshop.symmetry_enabled
-			KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8:
+			KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7:
 				if _cocoon_open:
-					var kind: int = int(event.keycode) - int(KEY_1)
-					_hud.workshop.held_kind = kind
-
-
-func _read_bout() -> void:
-	_bout = _sim.call("get_bout_state") if _dueling() else PackedInt32Array()
-	_bout_draft_open = _bout.size() >= 7 and _bout[2] == _local_peer_id
-
-
-func _rematch() -> void:
-	_read_bout()
-	_sim.call("reset_bout" if _bout[6] != 0 or Input.is_key_pressed(KEY_SHIFT) else "reset_duel_round")
-	_resume_tempo()
-
-
-func _resume_tempo() -> void:
-	_freeze = 0
-	_tempo = 1.0
-
-
-func _on_bout_graft_requested(offer_idx: int, angle_offset: float) -> void:
-	if _sim.call("apply_bout_graft", _local_peer_id, offer_idx, angle_offset):
-		_sfx.play_sfx("pickup", -4.0)
-		_bout_draft_open = false
-		_resume_tempo()
-
-
-func _queue_depth(delta: int) -> void:
-	_depth_delta_queued = delta
-	_hud.seek_upwelling()
+					_hud.workshop.held_kind = Workshop.TURRET[event.keycode - KEY_1]
 
 
 func _on_shape_requested(stretch: float) -> void:
@@ -288,10 +262,10 @@ func _rpc_request_remove_organ(slot_idx: int) -> void:
 
 
 @rpc("any_peer", "unreliable_ordered")
-func _rpc_client_input(stroke: Vector2, aim: Vector2, buttons: int, dive: int) -> void:
+func _rpc_client_input(stroke: Vector2, aim: Vector2, buttons: int) -> void:
 	if not _is_authoritative():
 		return
-	_sim.call("set_player_input", _seat(multiplayer.get_remote_sender_id()), stroke, aim, buttons, dive)
+	_sim.call("set_player_input", _seat(multiplayer.get_remote_sender_id()), stroke, aim, buttons, 0)
 
 
 @rpc("authority", "unreliable_ordered")
@@ -303,15 +277,12 @@ func _rpc_snapshot(bytes: PackedByteArray, events_flat: PackedFloat32Array) -> v
 
 
 func _held_buttons() -> int:
-	var dueling := _dueling()
-	var shift := Input.is_key_pressed(KEY_SHIFT)
 	var held := {
 		Press.JET: Input.is_action_pressed("jump"),
 		Press.SHOCK: Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT),
-		Press.BOMB: Input.is_key_pressed(KEY_E) if dueling else Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT),
-		Press.CHIRP: dueling and Input.is_key_pressed(KEY_Q),
-		Press.PARRY: shift and not dueling,
-		Press.INHALE: shift if dueling else Input.is_key_pressed(KEY_R),
+		Press.BOMB: Input.is_key_pressed(KEY_E),
+		Press.CHIRP: Input.is_key_pressed(KEY_Q),
+		Press.INHALE: Input.is_key_pressed(KEY_SHIFT),
 		Press.FREE_MOVE: true,
 	}
 	return held.keys().filter(func(b: int) -> bool: return held[b]).reduce(func(sum: int, b: int) -> int: return sum | b, 0)
@@ -319,12 +290,9 @@ func _held_buttons() -> int:
 
 func _physics_process(delta: float) -> void:
 	_update_aim_world()
-	_read_bout()
 
 	var stroke := Vector2.ZERO if _cocoon_open else Input.get_vector("move_left", "move_right", "move_forward", "move_backward")
 	var buttons := _queued | (Press.COCOON if _cocoon_open else _held_buttons())
-	var dive := _depth_delta_queued
-	_depth_delta_queued = 0
 	_queued = 0
 
 	if _demo:
@@ -332,16 +300,12 @@ func _physics_process(delta: float) -> void:
 		stroke = act.stroke
 		_aim_world = Vector3(act.aim.x, _local_pos.y, act.aim.y)
 		buttons = act.buttons
-		dive = act.dive
 		_cocoon_open = buttons & Press.COCOON != 0
-	if _bout_draft_open:
-		stroke = Vector2.ZERO
-		buttons = 0
 	var aim := Vector2(_aim_world.x, _aim_world.z)
 
 	if _is_authoritative():
-		_sim.call("set_player_input", _local_peer_id, stroke, aim, buttons, dive)
-		if _bout_draft_open or (_cocoon_open and _alone()):
+		_sim.call("set_player_input", _local_peer_id, stroke, aim, buttons, 0)
+		if _cocoon_open and _alone():
 			_sim.call("settle", _local_peer_id, delta)
 		elif _freeze > 0:
 			_freeze -= 1
@@ -362,15 +326,14 @@ func _physics_process(delta: float) -> void:
 				_unsent.clear()
 	else:
 		_input_timer += delta
-		if _input_timer >= 0.033 or dive != 0 or buttons & ONE_SHOT != 0:
+		if _input_timer >= 0.033 or buttons & ONE_SHOT != 0:
 			_input_timer = 0.0
-			_rpc_client_input.rpc_id(1, stroke, aim, buttons, dive)
+			_rpc_client_input.rpc_id(1, stroke, aim, buttons)
 		_sim.call("predict", delta)
 
 
 func _process(delta: float) -> void:
-	_read_bout()
-	var ahead := 0.0 if _cocoon_open or _bout_draft_open or _freeze > 0 else Engine.get_physics_interpolation_fraction() * _tempo / Engine.physics_ticks_per_second
+	var ahead := 0.0 if _cocoon_open or _freeze > 0 else Engine.get_physics_interpolation_fraction() * _tempo / Engine.physics_ticks_per_second
 	_sync_players(ahead, delta)
 	_handle_events(_inbox)
 	_inbox.clear()
@@ -415,6 +378,7 @@ func _sync_players(ahead: float, delta: float) -> void:
 			cell.set_combat_states(states[0], states[1], states[2], states[3], states[4])
 			cell.sync_state(body, organs, health, ahead if alive else 0.0, delta)
 			cell.apply_wounds(_sim.call("get_wounds_buffer", pid))
+			cell.apply_grafts(_sim.call("get_grafts_buffer", pid), _local_peer_id)
 			if bubble_now and alive and body[10] > 0.5:
 				_vent_bubbles(cell, organs)
 			_leak(cell, delta)
@@ -423,14 +387,9 @@ func _sync_players(ahead: float, delta: float) -> void:
 		if pid == _local_peer_id:
 			if alive:
 				_local_pos = cell.position
-			_ocean.follow(_local_pos, cell.velocity if alive else Vector2.ZERO, cell.size, cell.sight, _cocoon_open or _bout_draft_open, delta)
-			_ocean.welcome(cell.in_upwelling and (cell.can_rise or cell.can_sink))
-			_hud.upwelling = _ocean.nearest_upwelling(_local_pos).position
+			_ocean.follow(_local_pos, cell.velocity if alive else Vector2.ZERO, cell.size, cell.sight, _cocoon_open, delta)
 			_hud.sync_genome(_sim.call("get_genome", pid), _sim.call("get_prices", pid))
-			_hud.sync_local(cell, body, organs, alive, health, flat[i + 14], flat[i + 15], flat[i + 16], 0.0 if _dueling() else flat[i + 19], _cocoon_open, delta)
-			_hud.sync_bout(_bout, organs, _dueling())
-			if _dueling():
-				_hud.workshop.sync_bout_draft(cell, organs, _bout.slice(3, 6) if _bout_draft_open else PackedInt32Array(), _bout_draft_open)
+			_hud.sync_local(cell, body, organs, alive, health, flat[i + 14], flat[i + 15], flat[i + 16], flat[i + 19], _cocoon_open, delta)
 		elif alive and not cell.hidden and cell.position.distance_to(_local_pos) < Arsenal.SIGHTED:
 			_hud.arsenal.sight(cell)
 	for pid: int in _cells.keys():
@@ -488,7 +447,7 @@ func _spill(cell: CreatureVisual) -> void:
 func _strike(at: Vector3, strength: float) -> void:
 	var away := Vector2(_local_pos.x - at.x, _local_pos.z - at.z)
 	_ocean.jolt(0.95 * clampf(strength, 0.35, 1.8) * (1.0 - clampf(away.length() / EARSHOT, 0.0, 1.0)))
-	if away.length() < (DUEL_REACH if _dueling() else PERSONAL_SPACE):
+	if away.length() < IMPACT_REACH:
 		_ocean.punch(away.normalized() * strength * 17.0)
 		if _alone():
 			var hitstop := LIGHT_HITSTOP if strength < SOLID_HIT else minf(HITSTOP_LIMIT, HITSTOP_PER_STRENGTH * strength)
@@ -540,11 +499,8 @@ func _handle_events(flat: PackedFloat32Array) -> void:
 					_sfx.play_sfx("crack", -2.0)
 			4:
 				_splash(Debris.BUBBLE, 8, at, 2.2, 0.08, FOAM)
-				if distance < 9.0 and not _dueling():
+				if distance < 9.0:
 					_sfx.play_sfx("jet", -15.0)
-			5:
-				if int(flat[i + 5]) == _local_peer_id:
-					_sfx.play_sfx("depth", -9.0)
 			6:
 				if distance < 7.0:
 					_sfx.play_sfx("pickup", -12.0)

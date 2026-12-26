@@ -389,6 +389,7 @@ pub enum PickupKind {
     Biomass = 0,
     TornOrgan = 1,
     Flesh = 2,
+    Heal = 3,
 }
 
 impl PickupKind {
@@ -397,7 +398,8 @@ impl PickupKind {
         match v {
             0 => Self::Biomass,
             1 => Self::TornOrgan,
-            _ => Self::Flesh,
+            2 => Self::Flesh,
+            _ => Self::Heal,
         }
     }
 }

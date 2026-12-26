@@ -7,7 +7,7 @@ signal lobby_joined(error)
 signal lobby_match_list_updated(lobbies: Array)
 signal session_ended(reason: String)
 
-var selected_game_mode: int = 3
+var selected_game_mode: int = 0
 var is_solo_session: bool = false
 
 var _backend: Node

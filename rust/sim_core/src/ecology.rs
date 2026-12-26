@@ -8,8 +8,17 @@ const LARDER: usize = 24;
 const NIBBLE_SECONDS: f32 = 0.24;
 const NIBBLE_SHRINK: f32 = 0.80;
 const STING_SECONDS: f32 = 1.3;
-const GROWTH: f32 = 1.6;
-const REGROWTH_PER_NUTRITION: f32 = 0.035;
+const NIBBLE_SHARE: f32 = 0.3;
+const ROT_ONSET_TTL: f32 = 44.0;
+const ROT_SECONDS: f32 = 4.5;
+const ROTTEN_MEAT: f32 = 4.0;
+const REMEDY_DNA: f32 = 2.0;
+
+enum Meal {
+    Protein(f32),
+    Remedy { dna: f32, regrowth: f32, mending: f32 },
+    Poison { wound: f32 },
+}
 
 struct Hunter {
     index: usize,
@@ -53,9 +62,18 @@ impl PrimitiveSpecies {
         match self {
             Self::Photocyte => 5.0,
             Self::Flagellate => 9.0,
-            Self::Scavenger => 16.0,
+            Self::Scavenger => 3.0,
             Self::Parasite => 8.0,
             Self::PlayerClone => 10.0,
+        }
+    }
+
+    fn meal(self, share: f32) -> Meal {
+        let dna = self.nutrition() * share;
+        match self {
+            Self::Photocyte | Self::Flagellate | Self::PlayerClone => Meal::Protein(dna),
+            Self::Scavenger => Meal::Remedy { dna, regrowth: 0.26 * share, mending: 0.22 * share },
+            Self::Parasite => Meal::Poison { wound: 0.16 * share },
         }
     }
 
@@ -100,6 +118,15 @@ impl Pickup {
             PickupKind::Biomass => 0.26 + 0.012 * self.value.min(20.0),
             PickupKind::TornOrgan => 0.62,
             PickupKind::Flesh => 0.17 + 0.030 * self.value.min(10.0),
+            PickupKind::Heal => 0.34,
+        }
+    }
+
+    fn meal(&self) -> Option<Meal> {
+        match self.kind {
+            PickupKind::Biomass | PickupKind::Flesh => Some(Meal::Protein(self.value)),
+            PickupKind::Heal => Some(Meal::Remedy { dna: REMEDY_DNA, regrowth: 0.28, mending: 0.25 }),
+            PickupKind::TornOrgan => None,
         }
     }
 
@@ -150,19 +177,19 @@ impl WorldSim {
         true
     }
 
-    fn feed(&mut self, peer: i32, nutrition: f32, growth: f32) {
-        if let Some(p) = self.players.iter_mut().find(|p| p.peer_id == peer && p.alive) {
-            p.dna += nutrition;
-            if self.mode == GameMode::Duel {
-                return;
+    fn feed(&mut self, peer: i32, meal: Meal) {
+        let Some(p) = self.players.iter_mut().find(|p| p.peer_id == peer && p.alive) else { return };
+        match meal {
+            Meal::Protein(dna) => p.dna += dna,
+            Meal::Remedy { dna, regrowth, mending } => {
+                p.dna += dna;
+                p.body.heal(regrowth);
+                p.mend(p.max_hp * mending);
             }
-            if p.boss.is_none() {
-                p.mass = (p.mass + growth * GROWTH).min(MAX_MASS);
-                p.recompute_derived();
+            Meal::Poison { wound } => {
+                p.body.wound(0.0, wound);
+                p.hit_flash = 0.7;
             }
-            let healing = if p.aggro_timer > 0.0 { 0.15 } else { 0.6 };
-            p.mend(nutrition * healing);
-            p.body.heal(nutrition * REGROWTH_PER_NUTRITION);
         }
     }
 
@@ -215,8 +242,7 @@ impl WorldSim {
             m.spin += (heading_error * m.species.turn_rate() * effort - m.spin * 9.0) * dt;
             m.heading = wrap_angle(m.heading + m.spin * dt);
 
-            let layer = if self.phase == MatchPhase::DryingPuddle { DepthLayer::Surface } else { m.target_depth };
-            m.y += (layer.y_height() - m.y) * (dt * 1.2).min(1.0);
+            m.y += (m.target_depth.y_height() - m.y) * (dt * 1.2).min(1.0);
 
             let depth = m.y;
             for h in hunters.iter().filter(|h| (h.y - depth).abs() < 4.2) {
@@ -282,7 +308,7 @@ impl WorldSim {
 
     pub(crate) fn engulf(&mut self, peer: i32, m: &mut Primitive) {
         m.captor = peer;
-        self.feed(peer, m.species.nutrition(), 0.07);
+        self.feed(peer, m.species.meal(1.0));
         self.events.push(SimEvent::at(EVENT_ENGULF, m.pos, m.y, peer as f32, m.species as u8 as f32));
     }
 
@@ -290,17 +316,20 @@ impl WorldSim {
         m.chewed = NIBBLE_SECONDS;
         m.stun = NIBBLE_SECONDS * 2.0;
         m.radius *= NIBBLE_SHRINK;
-        let value = m.species.nutrition() * 0.3;
-        if let Some(bite) = self.spawn_flesh(m.pos, m.y, m.vel, value) {
+        if let Some(bite) = self.spawn_flesh(m.pos, m.y, m.vel, m.species.nutrition() * NIBBLE_SHARE) {
             bite.captor = peer;
         }
-        self.feed(peer, value, 0.02);
+        self.feed(peer, m.species.meal(NIBBLE_SHARE));
         self.events.push(SimEvent::at(EVENT_BITE, m.pos, m.y, peer as f32, m.species as u8 as f32));
     }
 
     pub(crate) fn rupture(&mut self, m: &Primitive, carried: Vec2) {
         self.events.push(SimEvent::at(EVENT_RUPTURE, m.pos, m.y, m.radius, m.species as u8 as f32));
         self.fluid.push(m.pos, carried * 0.05);
+        if m.species == PrimitiveSpecies::Scavenger {
+            self.spawn_pickup(PickupKind::Heal, OrganKind::Flagellum, m.pos, m.y, carried, REMEDY_DNA);
+            return;
+        }
         for k in 0..3 {
             let out = Vec2::from_angle(k as f32 * 2.1 + m.phase);
             self.spawn_flesh(m.pos + out * (m.radius * 0.4), m.y, carried + out * 2.2, m.species.nutrition() * 0.45);
@@ -386,14 +415,12 @@ impl WorldSim {
                 _ => PrimitiveSpecies::Parasite,
             };
             let pos = self.secluded_spot();
-            let depth = DepthLayer::from_u8(self.rng.usize(3) as u8);
             let size = species.size(&mut self.rng);
-            self.primitives[slot] = Primitive::spawn(species, pos, depth, size);
+            self.primitives[slot] = Primitive::spawn(species, pos, DepthLayer::Pelagic, size);
         }
         if self.pickups.len() < LARDER {
             let pos = self.secluded_spot();
-            let depth = DepthLayer::from_u8(self.rng.usize(3) as u8);
-            self.spawn_pickup(PickupKind::Biomass, OrganKind::Flagellum, pos, depth.y_height(), Vec2::ZERO, 12.0);
+            self.spawn_pickup(PickupKind::Biomass, OrganKind::Flagellum, pos, DepthLayer::Pelagic.y_height(), Vec2::ZERO, 12.0);
         }
     }
 
@@ -426,15 +453,20 @@ impl WorldSim {
                 continue;
             }
             k.ttl -= dt;
+            let rots = k.kind == PickupKind::TornOrgan;
+            if rots && k.ttl <= ROT_ONSET_TTL {
+                k.ttl = k.ttl.min(ROT_SECONDS);
+            }
             k.active = k.ttl > 0.0;
             k.vel += (self.fluid.sample(k.pos) - k.vel) * (1.0 - (-1.5 * dt).exp());
             k.pos = (k.pos + k.vel * dt).clamp_len(self.arena_radius);
             let (at, depth) = (k.pos, k.y);
             for h in hunters.iter().filter(|h| (h.y - depth).abs() < 4.2 && (h.pos - at).len_sq() < 200.0) {
+                let mouths: &[f32] = if rots { &[] } else { &h.mouths };
                 let mut morsel = k.morsel();
                 let p = &mut self.players[h.index];
-                p.body.inhale(&mut morsel, &h.mouths, dt);
-                let meeting = p.body.meet(&mut morsel, &h.mouths);
+                p.body.inhale(&mut morsel, mouths, dt);
+                let meeting = p.body.meet(&mut morsel, mouths);
                 p.follow_body();
                 (k.pos, k.vel) = (morsel.pos, morsel.vel);
                 if meeting == Meeting::Mouthed {
@@ -444,13 +476,18 @@ impl WorldSim {
             }
             self.pickups[i] = k;
         }
+        let rotten: Vec<Pickup> = self.pickups.extract_if(.., |k| !k.active && k.kind == PickupKind::TornOrgan).collect();
         self.pickups.retain(|k| k.active);
+        for k in rotten {
+            self.spawn_flesh(k.pos, k.y, k.vel, ROTTEN_MEAT);
+        }
     }
 
     pub(crate) fn devour(&mut self, peer: i32, k: &mut Pickup) {
+        let Some(meal) = k.meal() else { return };
         k.captor = peer;
         self.events.push(SimEvent::at(EVENT_ENGULF, k.pos, k.y, peer as f32, 9.0));
-        self.feed(k.captor, k.value, if k.kind == PickupKind::Flesh { 0.03 } else { 0.14 });
+        self.feed(peer, meal);
     }
 }
 
@@ -481,40 +518,167 @@ mod tests {
     use super::*;
     use crate::hit::Wound;
 
-    const FLESH_VALUE: f32 = 8.0;
+    const DT: f32 = 1.0 / 60.0;
+    const MODES: [GameMode; 4] = [GameMode::Duel, GameMode::Ffa, GameMode::Teams, GameMode::Coop];
 
-    fn mauled_then_fed(mode: GameMode) -> (PlayerCell, PlayerCell) {
+    fn mauled(mode: GameMode) -> WorldSim {
         let mut sim = WorldSim::new(5, mode);
+        sim.banish_wilds();
+        sim.obstacles.clear();
+        sim.fluid.calm_water = true;
         sim.add_player(1, false, 1);
         let p = &mut sim.players[0];
+        (p.pos, p.heading, p.depth, p.y) = (Vec2::ZERO, 0.0, DepthLayer::Pelagic, DepthLayer::Pelagic.y_height());
+        p.organs = vec![OrganSlot::new(OrganKind::Flagellum, 1, core::f32::consts::PI)];
+        p.recompute_derived();
+        p.regrow_body();
         p.hp = p.max_hp * 0.5;
         p.wounds.push(Wound { angle: 0.0, severity: 0.5 });
         p.body.wounds.fill(0.5);
-        let before = p.clone();
-        let mut flesh = sim.spawn_flesh(before.pos, before.y, Vec2::ZERO, FLESH_VALUE).unwrap().clone();
-        sim.devour(1, &mut flesh);
-        assert_eq!(flesh.captor, 1);
+        sim
+    }
+
+    fn at_the_mouth(sim: &WorldSim) -> (Vec2, f32) {
+        let p = &sim.players[0];
+        (p.body.mount_point(0.0) + p.body.mount_dir(0.0) * 0.1, p.y)
+    }
+
+    fn after_pickup(mode: GameMode, kind: PickupKind) -> (PlayerCell, PlayerCell) {
+        let mut sim = mauled(mode);
+        let (at, y) = at_the_mouth(&sim);
+        sim.spawn_pickup(kind, OrganKind::Flagellum, at, y, Vec2::ZERO, 8.0);
+        let before = sim.players[0].clone();
+        sim.step_pickups(DT);
+        assert_eq!(sim.pickups[0].captor, 1, "{kind:?} must be swallowed");
         (before, sim.players[0].clone())
     }
 
-    #[test]
-    fn flesh_in_a_duel_pays_dna_without_healing() {
-        let (before, after) = mauled_then_fed(GameMode::Duel);
-        assert_eq!(after.dna, before.dna + FLESH_VALUE);
+    fn after_prey(species: PrimitiveSpecies) -> (PlayerCell, PlayerCell) {
+        let mut sim = mauled(GameMode::Ffa);
+        let (at, _) = at_the_mouth(&sim);
+        sim.primitives[0] = Primitive::spawn(species, at, DepthLayer::Pelagic, 0.44);
+        let before = sim.players[0].clone();
+        sim.step_primitives(DT);
+        assert_eq!(sim.primitives[0].captor, 1, "{species:?} must be swallowed");
+        (before, sim.players[0].clone())
+    }
+
+    fn assert_dna_only((before, after): (PlayerCell, PlayerCell), dna: f32) {
+        assert_eq!(after.dna, before.dna + dna);
         assert_eq!((after.hp, after.max_hp, after.mass), (before.hp, before.max_hp, before.mass));
         assert_eq!(after.body.wounds, before.body.wounds);
         assert_eq!(after.wounds[0].severity, before.wounds[0].severity);
     }
 
+    fn assert_heals((before, after): (PlayerCell, PlayerCell), dna: f32, regrowth: f32, mending: f32) {
+        assert_eq!((after.dna, after.mass), (before.dna + dna, before.mass));
+        assert!((after.hp - before.hp - before.max_hp * mending).abs() < 1e-3, "{} -> {}", before.hp, after.hp);
+        assert!(after.body.wounds.iter().zip(&before.body.wounds).all(|(now, was)| (was - now - regrowth).abs() < 1e-6));
+        assert!(after.wounds[0].severity < before.wounds[0].severity);
+    }
+
     #[test]
-    fn flesh_outside_duels_pays_dna_and_heals() {
-        for mode in [GameMode::Ffa, GameMode::Teams, GameMode::Coop] {
-            let (before, after) = mauled_then_fed(mode);
-            assert_eq!(after.dna, before.dna + FLESH_VALUE);
-            assert!(after.mass > before.mass && after.max_hp > before.max_hp);
-            assert!(after.hp / after.max_hp > before.hp / before.max_hp);
-            assert!(after.wounds[0].severity < before.wounds[0].severity);
-            assert!(after.body.wounds.iter().all(|&depth| depth == 0.5 - FLESH_VALUE * REGROWTH_PER_NUTRITION));
+    fn flesh_and_biomass_pay_dna_without_healing_in_every_mode() {
+        for mode in MODES {
+            for kind in [PickupKind::Flesh, PickupKind::Biomass] {
+                assert_dna_only(after_pickup(mode, kind), 8.0);
+            }
         }
+    }
+
+    #[test]
+    fn a_heal_pickup_closes_craters_in_every_mode() {
+        for mode in MODES {
+            assert_heals(after_pickup(mode, PickupKind::Heal), 2.0, 0.28, 0.25);
+        }
+    }
+
+    #[test]
+    fn photocytes_and_flagellates_pay_dna_only() {
+        for species in [PrimitiveSpecies::Photocyte, PrimitiveSpecies::Flagellate] {
+            assert_dna_only(after_prey(species), species.nutrition());
+        }
+    }
+
+    #[test]
+    fn a_scavenger_heals_craters() {
+        assert_heals(after_prey(PrimitiveSpecies::Scavenger), 3.0, 0.26, 0.22);
+    }
+
+    #[test]
+    fn a_swallowed_parasite_carves_the_mouth_and_pays_nothing() {
+        let (before, after) = after_prey(PrimitiveSpecies::Parasite);
+        assert!((after.body.wound_at(0.0) - before.body.wound_at(0.0) - 0.16).abs() < 0.02, "{}", after.body.wound_at(0.0));
+        assert!(after.body.wounds.iter().zip(&before.body.wounds).all(|(now, was)| now >= was));
+        assert_eq!((after.dna, after.hp, after.hit_flash), (before.dna, before.hp, 0.7));
+    }
+
+    #[test]
+    fn a_smashed_scavenger_drops_one_heal_and_other_prey_drops_flesh() {
+        for (species, drops) in [
+            (PrimitiveSpecies::Scavenger, vec![PickupKind::Heal]),
+            (PrimitiveSpecies::Photocyte, vec![PickupKind::Flesh; 3]),
+            (PrimitiveSpecies::Flagellate, vec![PickupKind::Flesh; 3]),
+        ] {
+            let mut sim = mauled(GameMode::Ffa);
+            sim.rupture(&Primitive::spawn(species, Vec2::new(9.0, 0.0), DepthLayer::Pelagic, 0.7), Vec2::ZERO);
+            assert_eq!(sim.pickups.iter().map(|k| k.kind).collect::<Vec<_>>(), drops);
+        }
+    }
+
+    #[test]
+    fn a_torn_organ_is_never_swallowed_and_rots_into_one_flesh() {
+        let mut sim = mauled(GameMode::Ffa);
+        let (at, y) = at_the_mouth(&sim);
+        sim.spawn_pickup(PickupKind::TornOrgan, OrganKind::Spike, at, y, Vec2::ZERO, 7.0);
+        let before = sim.players[0].clone();
+        let mut organ = sim.pickups[0].clone();
+        sim.devour(1, &mut organ);
+        assert_eq!(organ.captor, 0);
+        let mut last = at;
+        let mut ticks = 0;
+        while sim.pickups[0].kind == PickupKind::TornOrgan {
+            assert_eq!(sim.pickups[0].captor, 0);
+            last = sim.pickups[0].pos;
+            sim.step_pickups(DT);
+            ticks += 1;
+        }
+        assert!((ticks as f32 * DT - 5.5).abs() < 0.1, "rotted after {} s", ticks as f32 * DT);
+        assert_dna_only((before, sim.players[0].clone()), 0.0);
+        let [meat] = &sim.pickups[..] else { panic!("one chunk must remain, not {}", sim.pickups.len()) };
+        assert_eq!((meat.kind, meat.value, meat.captor), (PickupKind::Flesh, 4.0, 0));
+        assert!((meat.pos - last).len() < 0.1);
+    }
+
+    #[test]
+    fn an_organ_rots_into_flesh_even_when_the_pond_is_full() {
+        let mut sim = mauled(GameMode::Ffa);
+        while sim.spawn_pickup(PickupKind::TornOrgan, OrganKind::Spike, Vec2::new(20.0, 0.0), 0.0, Vec2::ZERO, 7.0).is_some() {}
+        let full = sim.pickups.len();
+        sim.pickups.iter_mut().for_each(|k| k.ttl = DT * 0.5);
+        sim.step_pickups(DT);
+        assert_eq!(sim.pickups.iter().filter(|k| k.kind == PickupKind::Flesh).count(), full);
+    }
+
+    #[test]
+    fn restocked_wildlife_and_food_share_one_layer() {
+        let mut sim = WorldSim::new(5, GameMode::Ffa);
+        sim.primitives.iter_mut().for_each(|m| m.active = false);
+        sim.pickups.clear();
+        (0..POPULATION).for_each(|_| sim.replenish());
+        let spawned: Vec<_> = sim.primitives.iter().filter(|m| m.active).collect();
+        assert_eq!(spawned.len(), POPULATION);
+        assert!(spawned.iter().all(|m| m.target_depth == DepthLayer::Pelagic && m.y == DepthLayer::Pelagic.y_height()));
+        assert_eq!(sim.pickups.len(), LARDER);
+        assert!(sim.pickups.iter().all(|k| k.y == DepthLayer::Pelagic.y_height()));
+    }
+
+    #[test]
+    fn wildlife_stays_in_the_pond_while_the_puddle_dries() {
+        let mut sim = WorldSim::new(5, GameMode::Ffa);
+        sim.phase = MatchPhase::DryingPuddle;
+        (0..600).for_each(|_| sim.step_primitives(DT));
+        assert!(sim.primitives.iter().any(|m| m.active));
+        assert!(sim.primitives.iter().filter(|m| m.active).all(|m| m.y == DepthLayer::Pelagic.y_height()));
     }
 }

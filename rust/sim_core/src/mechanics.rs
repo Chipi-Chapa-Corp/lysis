@@ -80,17 +80,16 @@ fn venom_and_a_coil_make_a_storm_only_together() {
 }
 
 #[test]
-fn a_coil_beside_a_plate_guards_instead_of_shooting() {
-    let swimmer: &[(OrganKind, f32)] = &[(Flagellum, PI)];
-    let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Armor, 0.0), (Shock, 0.5)]), (Vec2::new(3.4, 0.0), PI, swimmer)]);
-    sim.set_player_input(1, PlayerInput { shock: true, ..Default::default() });
-    run(&mut sim, 0.05);
-    assert!(sim.arcs.is_empty(), "a grounded coil must not discharge on click");
-    sim.set_player_input(1, PlayerInput::default());
-    sim.set_player_input(2, PlayerInput { move_z: -1.0, ..Default::default() });
-    let before = sim.players[1].hp;
-    run(&mut sim, 1.0);
-    assert!(sim.players[1].hp < before - 4.0, "touching a live shell must hurt: {before} -> {}", sim.players[1].hp);
+fn a_coil_beside_a_plate_shoots_as_hard_as_a_lone_one() {
+    let discharge = |organs: &[(OrganKind, f32)]| {
+        let mut sim = pool(&[(Vec2::ZERO, 0.0, organs), (Vec2::new(5.4, 0.0), PI, &[(Flagellum, PI)])]);
+        sim.set_player_input(1, PlayerInput { shock: true, ..Default::default() });
+        let events = run(&mut sim, 0.05);
+        (saw(&events, EVENT_SHOCK_ARC), sim.players[1].ledger.taken, sim.players[1].stun > 0.0)
+    };
+    let (plated, lone) = (discharge(&[(Armor, 0.0), (Shock, 0.5)]), discharge(&[(Shock, 0.5)]));
+    assert!(plated.0 && plated.1 > 10.0 && plated.2, "a coil beside a plate must fire: {plated:?}");
+    assert_eq!(plated, lone);
 }
 
 #[test]
@@ -110,48 +109,6 @@ fn a_live_shell_burns_harder_at_speed() {
     };
     let (parked, charging) = (burn(0.0), burn(8.0));
     assert!(parked > 3.0 && charging > parked * 1.4, "parked {parked}, charging {charging}");
-}
-
-#[test]
-fn a_well_timed_parry_turns_the_ram_around() {
-    let duel = |parry: bool, fan: f32| {
-        let lancer: &[(OrganKind, f32)] = &[(Spike, 0.0), (Flagellum, PI)];
-        let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Reflexor, fan)]), (Vec2::new(6.0, 0.0), PI, lancer)]);
-        sim.set_player_input(2, PlayerInput { move_z: -1.0, ..Default::default() });
-        let mut events = Vec::new();
-        for _ in 0..90 {
-            let near = (sim.players[1].pos - sim.players[0].pos).len() < 4.4;
-            sim.set_player_input(1, PlayerInput { parry: parry && near, ..Default::default() });
-            sim.step(DT);
-            events.append(&mut sim.events);
-        }
-        let lost = |i: usize| sim.players[i].max_hp - sim.players[i].hp;
-        (saw(&events, EVENT_PARRY), lost(0), lost(1))
-    };
-    let (caught, lost, dealt) = duel(true, 0.7);
-    let (_, open_wound, _) = duel(false, 0.7);
-    assert!(!duel(true, 2.6).0, "a fan turned away must not catch what comes from the front");
-    assert!(open_wound > 4.0, "the ram itself must land when nobody parries: {open_wound}");
-    assert!(caught && lost < open_wound * 0.6 && dealt > 5.0, "caught {caught} lost {lost} of {open_wound} dealt {dealt}");
-}
-
-#[test]
-fn a_raised_fan_stops_even_a_creeping_blade() {
-    let creep = |parry: bool| {
-        let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Reflexor, 0.0)]), (Vec2::new(5.2, 0.0), PI, &[(Spike, 0.0), (Flagellum, PI)])]);
-        sim.set_player_input(2, PlayerInput { move_z: -1.0, ..Default::default() });
-        let (mut closest, mut caught) = (f32::MAX, false);
-        for _ in 0..60 {
-            sim.set_player_input(1, PlayerInput { parry, ..Default::default() });
-            sim.step(DT);
-            caught |= saw(&sim.events, EVENT_PARRY);
-            let foe = &sim.players[1].body;
-            closest = closest.min(sim.players[0].body.nearest_surface(crate::body::span(foe, &foe.rods[0]).1).distance);
-        }
-        (closest, caught)
-    };
-    let ((stabbed, _), (stopped, caught)) = (creep(false), creep(true));
-    assert!(caught && stopped > stabbed + 0.2, "stopped at {stopped}, unguarded {stabbed}");
 }
 
 #[test]
@@ -177,14 +134,16 @@ fn healthy_prey_is_only_nibbled_unless_bitten_from_behind_or_stunned() {
     let bite = |facing: f32, stun: f32| {
         let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Mandible, 0.0)]), (Vec2::new(4.6, 0.0), facing, &[(Flagellum, PI)])]);
         (sim.players[1].stun, sim.players[1].organs[0].angle_offset) = (stun, 1.5);
-        let before = sim.players[1].hp;
         let biter = &mut sim.players[0];
         biter.shove(Vec2::new(9.0 * biter.body.mass, 0.0));
-        run(&mut sim, 0.4);
-        before - sim.players[1].hp
+        while sim.players[1].ledger.taken == 0.0 {
+            sim.step(DT);
+        }
+        (sim.players[1].ledger.taken, sim.players[1].body.max_wound())
     };
     let (nibble, nape, helpless) = (bite(PI, 0.0), bite(0.0, 0.0), bite(PI, 1.0));
-    assert!(nibble > 0.0 && nape > nibble * 1.8 && helpless > nibble * 2.0, "nibble {nibble} nape {nape} helpless {helpless}");
+    assert!(nape.0 > nibble.0 * 1.8 && helpless.0 > nibble.0 * 2.0, "nibble {nibble:?} nape {nape:?} helpless {helpless:?}");
+    assert!((0.15..0.5).contains(&nibble.1) && nape.1 > nibble.1 * 1.8 && helpless.1 > nibble.1 * 1.8, "nibble {nibble:?} nape {nape:?} helpless {helpless:?}");
 }
 
 #[test]
@@ -206,16 +165,17 @@ fn plates_bounce_needles_and_only_charged_ones_pierce() {
     let volley = |gun: &[(OrganKind, f32)], hide: &[(OrganKind, f32)]| {
         let mut sim = pool(&[(Vec2::ZERO, 0.0, gun), (Vec2::new(6.5, 0.0), PI, hide)]);
         sim.set_player_input(1, PlayerInput { shock: true, aim_x: 6.5, ..Default::default() });
-        let before = sim.players[1].hp;
         let events = run(&mut sim, 0.6);
-        (before - sim.players[1].hp, saw(&events, EVENT_DEFLECT))
+        let v = &sim.players[1];
+        (v.ledger.taken, v.organs[0].max_hp - v.organs[0].hp, v.body.max_wound(), saw(&events, EVENT_DEFLECT))
     };
-    let gun = [(Needler, 0.0)];
-    let (bare, _) = volley(&gun, &[(Flagellum, PI)]);
-    let (hurt, bounced) = volley(&gun, &[(Armor, 0.0)]);
-    let (pierced, _) = volley(&[(Needler, 0.0), (Shock, 0.8)], &[(Armor, 0.0)]);
+    let (gun, plate) = ([(Needler, 0.0)], [(Armor, 0.0)]);
+    let (bare, _, crater, _) = volley(&gun, &[(Flagellum, PI)]);
+    let (hurt, scuffed, shielded, bounced) = volley(&gun, &plate);
+    let (pierced, shredded, sheltered, deflected) = volley(&[(Needler, 0.0), (Shock, 0.8)], &plate);
     assert!(bounced && hurt < bare * 0.4, "bare {bare} plated {hurt}");
-    assert!(pierced > hurt * 2.0, "charged {pierced} plain {hurt}");
+    assert!(!deflected && pierced > hurt * 2.0 && shredded > scuffed * 2.0, "charged {pierced} and {shredded} off the plate, plain {hurt} and {scuffed}");
+    assert!(crater > 0.2 && shielded == 0.0 && sheltered == 0.0, "no needle carves flesh through a plate: {crater} {shielded} {sheltered}");
 }
 
 #[test]
@@ -281,14 +241,20 @@ fn an_arm_whips_after_the_cursor_mid_strike_and_feints_when_let_go_early() {
 }
 
 #[test]
-fn a_torn_organ_feeds_but_never_grafts() {
+fn a_torn_organ_is_never_swallowed_nor_grafted_and_rots() {
     let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Spike, 0.0), (Flagellum, PI)])]);
     let dna = sim.players[0].dna;
     sim.spawn_pickup(PickupKind::TornOrgan, Shock, Vec2::new(2.2, 0.0), DepthLayer::Pelagic.y_height(), Vec2::ZERO, 7.0);
     sim.set_player_input(1, PlayerInput { move_z: -0.4, ..Default::default() });
-    run(&mut sim, 5.0);
-    assert!(sim.players[0].dna > dna + 3.0, "{dna} -> {}", sim.players[0].dna);
-    assert_eq!(sim.players[0].organs.len(), 2);
+    let mut closest = f32::MAX;
+    while let Some(torn) = sim.pickups.iter().find(|k| k.kind == PickupKind::TornOrgan) {
+        assert_eq!(torn.captor, 0);
+        closest = closest.min(sim.players[0].body.nearest_surface(torn.pos).distance - torn.size());
+        sim.step(DT);
+    }
+    assert!(closest < 0.1, "the cell never touched the organ: {closest}");
+    assert_eq!((sim.players[0].dna, sim.players[0].organs.len()), (dna, 2));
+    assert!(sim.pickups.iter().any(|k| k.kind == PickupKind::Flesh));
 }
 
 #[test]
@@ -320,8 +286,10 @@ fn even_a_monster_needs_several_strikes_to_kill() {
         sim.players[0].regrow_body();
         sim.players[0].vel = Vec2::new(22.0, 0.0);
         run(&mut sim, 0.35);
-        let share = 1.0 - sim.players[1].hp / sim.players[1].max_hp;
+        let v = &sim.players[1];
+        let (share, crater) = (v.ledger.taken / v.max_hp, v.body.max_wound());
         assert!((0.12..0.40).contains(&share), "one strike of a grown {weapon:?} took {share}");
+        assert!(v.alive && (0.2..0.7).contains(&crater), "one strike of a grown {weapon:?} carved {crater}");
     }
 }
 
@@ -543,15 +511,21 @@ fn the_last_weapon_cracks_but_never_tears_off() {
 }
 
 #[test]
-fn a_heavy_blow_finishes_the_weak_and_feeds_the_killer() {
-    let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Spike, 0.0)]), (Vec2::new(5.0, 0.0), 0.0, &[(Flagellum, PI)])]);
-    sim.players[0].vel = Vec2::new(12.0, 0.0);
-    sim.players[0].hp *= 0.4;
-    sim.players[1].hp = sim.players[1].max_hp * 0.30;
-    let hurt = sim.players[0].hp;
-    let events = run(&mut sim, 0.6);
-    assert!(events.iter().any(|e| e.kind == EVENT_CELL_DEATH && e.param_b == 2.0));
-    assert!(sim.players[0].kills == 1 && sim.players[0].hp > hurt * 1.4);
+fn a_heavy_blow_kills_the_weak_only_through_a_bared_core_and_never_feeds_the_killer() {
+    let charge = |crater: f32| {
+        let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Spike, 0.0)]), (Vec2::new(5.0, 0.0), 0.0, &[(Flagellum, PI)])]);
+        sim.players[0].vel = Vec2::new(12.0, 0.0);
+        sim.players[0].hp *= 0.4;
+        sim.players[1].hp *= 0.2;
+        sim.players[1].body.wound(PI, crater);
+        let (hungry, weak) = (sim.players[0].hp, sim.players[1].hp);
+        let events = run(&mut sim, 0.6);
+        assert!(sim.players[1].ledger.taken > weak, "the blow must outweigh the {weak} hp left");
+        assert_eq!(sim.players[0].hp, hungry);
+        (saw(&events, EVENT_CELL_DEATH), sim.players[0].kills)
+    };
+    assert_eq!(charge(0.0), (false, 0));
+    assert_eq!(charge(0.9), (true, 1));
 }
 
 #[test]
@@ -787,7 +761,7 @@ fn a_human_like_bot_sees_a_beat_later_than_the_ceiling() {
         sim.players[1].regrow_body();
         (0..60).find(|_| {
             sim.step(DT);
-            sim.players[0].input.aim_z > sim.players[0].pos.y + 3.0
+            sim.players[0].input.aim_z > 3.0
         })
     };
     let (ceiling, human) = (noticed(0).unwrap(), noticed(13).unwrap());
@@ -908,7 +882,7 @@ fn a_shell_spills_from_the_side_it_was_struck_on() {
         let struck = Vec2::from_angle(side);
         sim.chip(0, 1000.0, at + struck * 1.6);
         sim.step_obstacles(DT);
-        assert!(sim.obstacles.is_empty() && sim.pickups.len() == 5);
+        assert!(sim.obstacles.is_empty() && sim.pickups.len() == 2);
         for morsel in &sim.pickups {
             assert!((morsel.pos - at).normalized().dot(struck) > 0.7 && morsel.vel.dot(struck) > 0.0, "struck at {side}, spilled {:?}", morsel.pos - at);
         }
@@ -1022,7 +996,7 @@ fn a_solo_match_starts_humble_and_far_from_the_player() {
         sim.ensure_solo_rivals(3);
         let me = sim.players[0].pos;
         for bot in &sim.players[1..] {
-            assert!((bot.pos - me).len() >= 28.0 && bot.dna <= 15.0 && (0.55..=0.65).contains(&bot.skill));
+            assert!((bot.pos - me).len() >= 24.0 && bot.dna <= 15.0 && (0.32..=0.44).contains(&bot.skill));
             assert!(bot.organs.len() == 2 && bot.organs.iter().all(|o| o.level == 1), "{} starts with {:?}", bot.build_name(), bot.organs);
             assert!(bot.organs.iter().any(|o| o.kind == Flagellum));
         }
@@ -1050,6 +1024,7 @@ fn a_bot_gives_up_a_chase_it_cannot_win_until_it_is_struck_again() {
     sim.players[0].truce = 0.0;
     sim.players[0].aggro_timer = 0.0;
     sim.players[1].pos = sim.players[0].pos + Vec2::new(21.0, 0.0);
+    sim.players[1].regrow_body();
     run(&mut sim, 0.5);
     assert_eq!(sim.players[0].quarry, 0, "nobody is hunted from beyond the tether");
 }
@@ -1066,7 +1041,7 @@ fn a_dart_drags_a_rusher_down_for_a_moment() {
             sim.step(DT);
             snared += if sim.players[1].snared > 0.0 { DT } else { 0.0 };
         }
-        (sim.players[1].pos.x, snared, sim.players[1].max_hp - sim.players[1].hp)
+        (sim.players[1].pos.x, snared, sim.players[1].ledger.taken)
     };
     let ((free, _, _), (dragged, snared, hurt)) = (rush(false), rush(true));
     assert!(dragged > free + 0.3 && snared > 0.3, "swam to {free} freely, to {dragged} under fire, snared {snared} s");

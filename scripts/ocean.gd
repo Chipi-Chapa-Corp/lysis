@@ -16,7 +16,6 @@ const DEBRIS_CAPACITY := 1000
 const OBSTACLE_CAPACITY := 64
 const WAVE_CAPACITY := 32
 const INSTANCE_STRIDE := 20
-const UPWELLING_RADIUS := 2.8
 
 var camera: Camera3D
 var focus: Vector3 = Vector3.ZERO
@@ -38,7 +37,6 @@ var _waves: MultiMesh
 var _holes: MultiMesh
 var zoom: float = 1.0
 var _torn: TornOrgans
-var _upwellings: Array[MeshInstance3D] = []
 var _shake: float = 0.0
 var _recoil: Vector3 = Vector3.ZERO
 var _recoil_speed: Vector3 = Vector3.ZERO
@@ -131,7 +129,7 @@ func _build_water() -> void:
 
 	var sheet := PlaneMesh.new()
 	sheet.size = Vector2(64.0, 64.0)
-	var current := _material("res://shaders/current.gdshader", -1)
+	var current := _material("res://shaders/current.gdshader", -3)
 	current.set_shader_parameter("velocity", _flow)
 	_current = _place(sheet, current)
 
@@ -153,51 +151,33 @@ func _build_water() -> void:
 func _build_drifters() -> void:
 	var speck := PlaneMesh.new()
 	speck.size = Vector2(2.0, 2.0)
-	_motes = _swarm(speck, _material("res://shaders/mote.gdshader", 1), MOTE_CAPACITY, false, MOTE_CAPACITY)
+	_motes = _swarm(speck, _material("res://shaders/mote.gdshader", -2), MOTE_CAPACITY, false, MOTE_CAPACITY)
 	var box := BoxMesh.new()
 	box.size = Vector3.ONE * 2.0
 	_plankton = _swarm(box, _material("res://shaders/plankton.gdshader"), PLANKTON_CAPACITY, true, 256)
 	_obstacles = _swarm(box, _material("res://shaders/obstacle.gdshader"), OBSTACLE_CAPACITY, true, 32)
 	var canopy := PlaneMesh.new()
 	canopy.size = Vector2.ONE * 2.6
-	_mats = _swarm(canopy, _material("res://shaders/mat.gdshader", 2), OBSTACLE_CAPACITY, true, 16)
-	_waves = _swarm(speck, _material("res://shaders/wave.gdshader", 4), WAVE_CAPACITY, true, 16)
-	_holes = _swarm(speck, _material("res://shaders/hole.gdshader", 5), WAVE_CAPACITY, true, 16)
+	_mats = _swarm(canopy, _material("res://shaders/mat.gdshader", -2), OBSTACLE_CAPACITY, true, 16)
+	_waves = _swarm(speck, _material("res://shaders/wave.gdshader", -1), WAVE_CAPACITY, true, 16)
+	_holes = _swarm(speck, _material("res://shaders/hole.gdshader", -1), WAVE_CAPACITY, true, 16)
 	var blob := SphereMesh.new()
 	blob.radius = 1.0
 	blob.height = 2.0
 	blob.radial_segments = 12
 	blob.rings = 6
 	_debris = _swarm(blob, _material("res://shaders/debris.gdshader", 2), DEBRIS_CAPACITY, true, 128)
-	_ichor = _swarm(speck, _material("res://shaders/ichor.gdshader", 1), DEBRIS_CAPACITY, true, 128)
+	_ichor = _swarm(speck, _material("res://shaders/ichor.gdshader", -1), DEBRIS_CAPACITY, true, 128)
 	_torn = TornOrgans.new()
 	add_child(_torn)
 
 
-func open_upwellings(spots: PackedVector2Array) -> void:
-	var column := CylinderMesh.new()
-	column.top_radius = UPWELLING_RADIUS
-	column.bottom_radius = UPWELLING_RADIUS * 0.8
-	column.height = 30.0
-	column.radial_segments = 24
-	column.rings = 12
-	column.cap_top = false
-	column.cap_bottom = false
-	for at in spots:
-		var funnel := _place(column, _material("res://shaders/upwelling.gdshader", 1))
-		funnel.position = Vector3(at.x, 0.5, at.y)
-		_upwellings.append(funnel)
+func open_upwellings(_spots: PackedVector2Array) -> void:
+	pass
 
 
-func nearest_upwelling(to: Vector3) -> MeshInstance3D:
-	var flat_distance := func(m: MeshInstance3D) -> float: return Vector2(m.position.x - to.x, m.position.z - to.z).length()
-	return _upwellings.reduce(func(a: MeshInstance3D, b: MeshInstance3D) -> MeshInstance3D: return a if flat_distance.call(a) < flat_distance.call(b) else b)
-
-
-func welcome(ready: bool) -> void:
-	var here := nearest_upwelling(focus)
-	for funnel in _upwellings:
-		funnel.material_override.set_shader_parameter("ready", 1.0 if ready and funnel == here else 0.0)
+func welcome(_can_change_depth: bool) -> void:
+	pass
 
 
 func _swarm(mesh: Mesh, material: Material, capacity: int, tinted: bool, initial: int = 32) -> MultiMesh:
