@@ -333,32 +333,41 @@ float relief(vec3 p) {
 
 float field(vec3 p) {
 	p *= squeeze;
-	float eaten = lysis * (0.25 + 2.2 * grain(p * 0.6 + seed));
+	float eaten = lysis > 0.0 ? lysis * (0.25 + 2.2 * grain(p * 0.6 + seed)) : 0.0;
 	return (egg(p, vec3(0.92, 0.62, 0.76)) + relief(p) + eaten) * 0.6;
 }
 
 vec3 slope(vec3 p) {
-	vec2 k = vec2(1.0, -1.0);
-	float e = 0.012;
-	return normalize(k.xyy * field(p + k.xyy * e) + k.yyx * field(p + k.yyx * e) + k.yxy * field(p + k.yxy * e) + k.xxx * field(p + k.xxx * e) + vec3(0.0, 1e-5, 0.0));
+	vec3 n = vec3(0.0, 1e-5, 0.0);
+	int zero = min(int(TIME), 0);
+	for (int i = zero; i < 4; i++) {
+		vec3 k = 2.0 * vec3(float(((i + 3) >> 1) & 1), float((i >> 1) & 1), float(i & 1)) - 1.0;
+		n += k * field(p + k * 0.012);
+	}
+	return normalize(n);
 }
 
 void fragment() {
 	vec3 dir = normalize(local_point - local_eye);
 	float pixel = max(length(fwidth(dir)) * 0.7, 0.0002);
-	vec3 enter = min((-half_box - local_eye) / dir, (half_box - local_eye) / dir);
-	float t = max(max(enter.x, enter.y), max(enter.z, 0.0));
-	float far = length(local_point - local_eye);
+	vec3 inv = 1.0 / dir;
+	vec3 enter = min((-half_box - local_eye) * inv, (half_box - local_eye) * inv);
+	vec2 span = crossing(local_eye * (1.0 / 1.38), dir * (1.0 / 1.38));
+	float t = max(max(max(enter.x, enter.y), max(enter.z, 0.0)), span.x);
+	float far = min(length(local_point - local_eye), span.y);
+	if (t > far) {
+		discard;
+	}
 	float closest = 1e3;
 	float closest_t = t;
-	for (int i = 0; i < 48 && t < far && closest > 0.4; i++) {
+	for (int i = 0; i < 24 && t < far && closest > 0.5; i++) {
 		float d = field(local_eye + dir * t);
 		float ratio = d / (pixel * t);
 		if (ratio < closest) {
 			closest = ratio;
 			closest_t = t;
 		}
-		t += max(d, pixel * t * 0.35);
+		t += max(d * 1.05, pixel * t * 0.45);
 	}
 	float cover = clamp(1.4 - closest, 0.0, 1.0);
 	if (cover < 0.01) {
@@ -375,11 +384,14 @@ void fragment() {
 	float nuclei = smoothstep(0.17, 0.07, pits) * (1.0 - gore);
 
 	float e = 0.012;
-	vec3 bump = vec3(grain(q * 2.0 + vec3(e, 0.0, 0.0)), grain(q * 2.0 + vec3(0.0, e, 0.0)), grain(q * 2.0 + vec3(0.0, 0.0, e))) - grain(q * 2.0);
+	vec3 gq = q * 2.0;
+	float g0 = grain(gq);
+	vec3 bump = vec3(grain(gq + vec3(e, 0.0, 0.0)), grain(gq + vec3(0.0, e, 0.0)), grain(gq + vec3(0.0, 0.0, e))) - g0;
 	n = normalize(n - (bump - n * dot(bump, n)) * mix(1.4, 3.0, gore));
 
 	vec3 v = -dir;
-	float rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.5);
+	float omf = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+	float rim = omf * omf * sqrt(omf);
 	vec3 rind = mix(plasma, membrane, smoothstep(0.40, 0.70, fine) * 0.35 + rim * 0.4) * (0.35 + 0.8 * grain(q * 2.7));
 	rind = mix(mix(rind, CLOT, fibre * 0.55), membrane, nuclei * 0.6);
 	vec3 meat = mix(CLOT, mix(CLOT, membrane, 0.35), fibre * 0.7) * (0.4 + fine);
@@ -500,6 +512,9 @@ var _streak_force: float = 0.0
 var _last_lysis: float = -1.0
 var _last_lurking: float = -1.0
 var _last_bites: int = -1
+var _last_phys_frame: int = -1
+var _growing: bool = true
+var _had_heat: bool = false
 var _param_cache: Dictionary[StringName, Variant] = {}
 var _cover_buf := PackedFloat32Array()
 var _meals_buf := PackedVector4Array()
@@ -720,31 +735,43 @@ func sync_state(flat: PackedFloat32Array, organs: PackedFloat32Array, health: fl
 	_pitch += _pitch_speed * delta
 	basis = (Basis(Vector3.UP, -heading) * Basis(Vector3.BACK, _pitch) * Basis(Vector3.RIGHT, _roll)).scaled(Vector3.ONE * size) * _flex(delta)
 
-	for i in NODES:
-		_shift[i] = Vector2(flat[HEADER + i * 2], flat[HEADER + i * 2 + 1])
 	var effort := clampf(absf(flat[18]) + absf(flat[17]) * 0.6, 0.0, 1.0) if flat[9] <= 0.0 else 0.0
 	_stroke += delta * (2.0 + 7.0 * effort) * (0.0 if flat[9] > 0.0 else 1.0)
 	_bite = maxf(0.0, _bite - delta * 3.0)
 
-	wounds = flat.slice(WOUND_BASE, WOUND_BASE + NODES)
-	_open_holes()
-	_wear_down(health, organs)
-	if not solo:
-		var sb := _shift.to_byte_array()
-		var hb := holes.to_byte_array()
-		sb.append_array(hb)
-		_ring_img.set_data(NODES, 2, false, Image.FORMAT_RGF, sb)
-		_ring_tex.update(_ring_img)
-	_material.set_shader_parameter("torso_ball", _torso_ball(clampf(flat[14], 0.6, 1.6)))
-	_material.set_shader_parameter("crack", flat.slice(CRACK_BASE, CRACK_BASE + NODES))
+	var pframe := Engine.get_physics_frames()
+	var tick_new := solo or pframe != _last_phys_frame
+	if tick_new:
+		_last_phys_frame = pframe
+		for i in NODES:
+			_shift[i] = Vector2(flat[HEADER + i * 2], flat[HEADER + i * 2 + 1])
+		wounds = flat.slice(WOUND_BASE, WOUND_BASE + NODES)
+		_open_holes()
+		_wear_down(health, organs)
+		if not solo:
+			var sb := _shift.to_byte_array()
+			var hb := holes.to_byte_array()
+			sb.append_array(hb)
+			_ring_img.set_data(NODES, 2, false, Image.FORMAT_RGF, sb)
+			_ring_tex.update(_ring_img)
+		_material.set_shader_parameter("torso_ball", _torso_ball(clampf(flat[14], 0.6, 1.6)))
+		_material.set_shader_parameter("crack", flat.slice(CRACK_BASE, CRACK_BASE + NODES))
+		_sync_meals(flat)
+	else:
+		_set_cached(&"decay", maxf(smoothstep(FINISHABLE, SPENT, health), LIMP_PALLOR * _limpness()))
 	_sync_scalar_params(flat, health)
-	_sync_meals(flat)
 	_lurk(delta)
 	_kindle(flat, delta)
-	_sync_organs(flat, organs, delta)
-	_sync_lashes(flat, organs)
+	if tick_new or _growing or _had_heat or not sprouts.is_empty() or _bite > 0.0 or _embers[Kindling.STRIKE] > 0.0 or _embers[Kindling.ARM] > 0.0 or _embers[Kindling.STORM] > 0.0:
+		_sync_organs(flat, organs, delta)
+	if tick_new or _growing or _embers[Kindling.RUSH] > 0.0:
+		_sync_lashes(flat, organs)
 	if not solo:
-		_sync_cilia(organs, effort, flat[17])
+		if tick_new:
+			_sync_cilia(organs, effort, flat[17])
+		else:
+			_cilia.set_shader_parameter("stroke", _stroke)
+			_cilia.set_shader_parameter("lurking", lurking)
 		_sync_aura(flat, health, delta)
 		_sync_brace()
 		_sync_wake(delta)
@@ -870,8 +897,8 @@ func _kindle(flat: PackedFloat32Array, delta: float) -> void:
 	for i in _embers.size():
 		_embers[i] = snappedf(lerpf(_embers[i], kindled[i] * living, 1.0 - exp(-delta * KINDLE_RATE)), 0.001)
 	kindled.fill(0.0)
-	_material.set_shader_parameter("strike", _embers[Kindling.STRIKE])
-	_material.set_shader_parameter("wind", _embers[Kindling.ARM])
+	_set_cached(&"strike", _embers[Kindling.STRIKE])
+	_set_cached(&"wind", _embers[Kindling.ARM])
 	_whip = fposmod(_whip + delta * WHIP_RATE, TAU)
 
 
@@ -884,8 +911,8 @@ func _sync_aura(flat: PackedFloat32Array, health: float, delta: float) -> void:
 		if w > max_wound:
 			max_wound = w
 	var bared := smoothstep(CORE_BARED.x, CORE_BARED.y, max_wound) * living
-	_material.set_shader_parameter("dying", maxf(dying, bared * CORE_THROB))
-	_material.set_shader_parameter("ember", _coat["ember"].lerp(CORE_BLAZE, bared))
+	_set_cached(&"dying", maxf(dying, bared * CORE_THROB))
+	_set_cached(&"ember", _coat["ember"].lerp(CORE_BLAZE, bared))
 	var unveiled := 1.0 - lurking
 	_aura_glows[&"strike"] = _embers[Kindling.STRIKE]
 	_aura_glows[&"wind"] = _embers[Kindling.ARM]
@@ -964,6 +991,13 @@ func apply_wounds(buffer: PackedFloat32Array) -> void:
 
 
 func apply_grafts(buffer: PackedFloat32Array, local_peer_id: int) -> void:
+	if buffer.is_empty():
+		if _held_chunk.visible:
+			_held_chunk.visible = false
+		if _last_patch_key != 0:
+			_last_patch_key = 0
+			_material.set_shader_parameter("patches", 0)
+		return
 	_held_chunk.visible = buffer.size() >= GRAFT_HEADER and buffer[2] > 0.5
 	if _held_chunk.visible:
 		_hold_chunk(buffer[0], coat_for_peer(int(buffer[1]), local_peer_id))
@@ -1025,7 +1059,7 @@ func _wear_down(health: float, organs: PackedFloat32Array) -> void:
 			var mount := i * TAU / NODES
 			_fray[i] = decay * (0.5 + 0.5 * sin(i * 2.4 + _seed * 9.0)) * _room_beside_organs(mount, organs)
 			_shift[i] -= rest_outline(mount) * WITHER * _fray[i]
-	_material.set_shader_parameter("decay", maxf(decay, LIMP_PALLOR * _limpness()))
+	_set_cached(&"decay", maxf(decay, LIMP_PALLOR * _limpness()))
 
 
 func _room_beside_organs(mount: float, organs: PackedFloat32Array) -> float:
@@ -1094,6 +1128,7 @@ func _sync_organs(flat: PackedFloat32Array, organs: PackedFloat32Array, delta: f
 	var bucklers := 0
 	var idx := 0
 	var any_heat := false
+	_growing = false
 	for i in raw_count:
 		var base := i * ORGAN_STRIDE
 		var kind := int(organs[base])
@@ -1104,6 +1139,8 @@ func _sync_organs(flat: PackedFloat32Array, organs: PackedFloat32Array, delta: f
 		sight += potency * (0.6 + 0.4 * level) if kind == Organ.OCELLUS else 0.0
 		_grown[i] = minf(1.0, _grown[i] + delta / GROWTH_SECONDS)
 		var g := _grown[i]
+		if g < 1.0:
+			_growing = true
 		var eased := 1.0 - pow(1.0 - g, 3.0) + 0.14 * sin(g * PI) * g
 		if carried and kind == Organ.ARMOR:
 			_sync_buckler(bucklers, flat, organs.slice(base, base + ORGAN_STRIDE), eased)
@@ -1160,6 +1197,7 @@ func _sync_organs(flat: PackedFloat32Array, organs: PackedFloat32Array, delta: f
 	_material.set_shader_parameter("organ_state", _org_state)
 	_material.set_shader_parameter("organ_ball", _org_balls)
 	_material.set_shader_parameter("organ_heat", _org_heat)
+	_had_heat = any_heat
 	_material.set_shader_parameter("has_heat", any_heat)
 	_material.set_shader_parameter("half_box", bounds * limber)
 

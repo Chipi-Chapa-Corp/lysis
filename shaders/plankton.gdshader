@@ -3,13 +3,31 @@ render_mode unshaded, cull_front, blend_mix, depth_draw_always, shadows_disabled
 
 #include "res://shaders/ocean.gdshaderinc"
 
-const vec3 BOX = vec3(1.7, 1.0, 1.25);
-
 varying flat vec4 frame;
 varying flat vec4 what;
+varying flat vec3 box;
 varying vec3 local_eye;
 varying vec3 local_point;
 varying flat vec3 center;
+
+vec3 kind_box(int kind) {
+	if (kind == 0) {
+		return vec3(0.98, 0.98, 0.98);
+	} else if (kind == 1) {
+		return vec3(1.68, 0.56, 0.68);
+	} else if (kind == 2) {
+		return vec3(1.48, 0.80, 0.85);
+	} else if (kind == 3) {
+		return vec3(1.50, 0.92, 0.92);
+	} else if (kind == 4) {
+		return vec3(1.66, 0.76, 0.92);
+	} else if (kind == 5) {
+		return vec3(1.06, 0.76, 1.06);
+	} else if (kind == 7) {
+		return vec3(1.52, 0.36, 0.42);
+	}
+	return vec3(1.38, 0.96, 1.12);
+}
 
 void vertex() {
 	vec3 axis = MODEL_MATRIX[0].xyz;
@@ -17,7 +35,8 @@ void vertex() {
 	center = MODEL_MATRIX[3].xyz;
 	frame = vec4(axis.xz / size, size, 0.0);
 	what = INSTANCE_CUSTOM;
-	VERTEX *= BOX;
+	box = kind_box(int(what.x + 0.5));
+	VERTEX *= box;
 	local_point = VERTEX;
 	vec3 e = (CAMERA_POSITION_WORLD - center) / size;
 	local_eye = vec3(e.x * frame.x + e.z * frame.y, e.y, -e.x * frame.y + e.z * frame.x);
@@ -132,9 +151,13 @@ float fringe(int kind, vec3 p, float gap) {
 }
 
 vec3 slope(vec3 p, int kind) {
-	vec2 k = vec2(1.0, -1.0);
-	float e = 0.012;
-	return normalize(k.xyy * field(p + k.xyy * e, kind) + k.yyx * field(p + k.yyx * e, kind) + k.yxy * field(p + k.yxy * e, kind) + k.xxx * field(p + k.xxx * e, kind) + vec3(0.0, 1e-5, 0.0));
+	vec3 n = vec3(0.0, 1e-5, 0.0);
+	int zero = min(int(TIME), 0);
+	for (int i = zero; i < 4; i++) {
+		vec3 k = 2.0 * vec3(float(((i + 3) >> 1) & 1), float((i >> 1) & 1), float(i & 1)) - 1.0;
+		n += k * field(p + k * 0.012, kind);
+	}
+	return normalize(n);
 }
 
 float heart(vec3 p, vec3 dir, vec3 at, float r) {
@@ -181,9 +204,11 @@ void fragment() {
 		n = normalize(p);
 	} else {
 		vec3 inv = 1.0 / dir;
-		vec3 enter = min((-BOX - local_eye) * inv, (BOX - local_eye) * inv);
-		float t0 = max(max(enter.x, enter.y), max(enter.z, 0.0));
-		float far = length(local_point - local_eye);
+		vec3 enter = min((-box - local_eye) * inv, (box - local_eye) * inv);
+		vec3 husk = box * 1.15;
+		vec2 span = crossing(local_eye / husk, dir / husk);
+		float t0 = max(max(max(enter.x, enter.y), max(enter.z, 0.0)), span.x);
+		float far = min(length(local_point - local_eye), span.y);
 		if (t0 > far) {
 			discard;
 		}
@@ -193,7 +218,7 @@ void fragment() {
 		float gap_t = t0;
 		bool hit = false;
 		t = t0;
-		for (int i = 0; i < 32 && t < far; i++) {
+		for (int i = 0; i < 20 && t < far; i++) {
 			float d = field(local_eye + dir * t, kind);
 			if (d < gap) {
 				gap = d;
@@ -204,11 +229,11 @@ void fragment() {
 				closest = ratio;
 				closest_t = t;
 			}
-			if (ratio < 0.4) {
+			if (ratio < 0.55) {
 				hit = true;
 				break;
 			}
-			t += max(d * 0.92, pixel * t * 0.35);
+			t += max(d * 0.98, pixel * t * 0.50);
 		}
 		float edge_cover = clamp(1.4 - closest, 0.0, 1.0);
 		cilia = hit ? 0.0 : fringe(kind, local_eye + dir * gap_t, gap) * (1.0 - edge_cover);
@@ -228,7 +253,8 @@ void fragment() {
 	}
 	vec3 v = -dir;
 	float facing = clamp(dot(n, v), 0.0, 1.0);
-	float rim = pow(1.0 - facing, 2.5);
+	float omf = 1.0 - facing;
+	float rim = omf * omf * sqrt(omf);
 
 	float fine = grain(p * 0.9);
 	float micro = kind == 6 || kind > 7 ? grain(p * 2.7) : 0.5;
@@ -320,13 +346,15 @@ void fragment() {
 	}
 	albedo = mix(albedo, vec3(0.75, 0.80, 0.62), cilia / max(cover, 0.01));
 
-	if (kind != 0 && kind != 5) {
-		vec3 bump = vec3(grain(p * 2.0 + vec3(0.012, 0.0, 0.0)), grain(p * 2.0 + vec3(0.0, 0.012, 0.0)), grain(p * 2.0 + vec3(0.0, 0.0, 0.012))) - grain(p * 2.0);
+	if (kind != 0 && kind != 5 && pixel * t < 0.025) {
+		vec3 gp = p * 2.0;
+		float g0 = grain(gp);
+		vec3 bump = vec3(grain(gp + vec3(0.012, 0.0, 0.0)), grain(gp + vec3(0.0, 0.012, 0.0)), grain(gp + vec3(0.0, 0.0, 0.012))) - g0;
 		n = normalize(n - (bump - n * dot(bump, n)) * 1.6);
 	}
 	vec3 wn = to_world(n);
 	vec3 wv = normalize(CAMERA_POSITION_WORLD - world);
-	float ao = clamp(0.55 + 0.45 * n.y + 0.25, 0.3, 1.0) * (kind == 0 ? 1.0 : clamp(field(p + n * 0.12, kind) / 0.12, 0.35, 1.0));
+	float ao = clamp(0.80 + 0.45 * n.y, 0.3, 1.0) * (kind == 0 || pixel * t >= 0.032 ? 1.0 : clamp(field(p + n * 0.12, kind) / 0.12, 0.35, 1.0));
 	vec3 color = lit(world, wn, wv, albedo * 0.75, rough, 0.045, ao, 1.0, through * 0.32, TIME) + glow;
 	color += vec3(0.05, 0.22, 0.25) * rim * 0.6;
 

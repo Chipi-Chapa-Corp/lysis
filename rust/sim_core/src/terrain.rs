@@ -133,6 +133,13 @@ impl WorldSim {
     }
 
     pub(crate) fn step_obstacles(&mut self, dt: f32) {
+        let keep = (-FRICTION * dt).exp();
+        let mut solid_buf = [(Vec2::ZERO, 0.0_f32, Vec2::ZERO, 0.0_f32); 32];
+        let mut solid_len = 0usize;
+        let mut extra_solids: Vec<(Vec2, f32, Vec2, f32)> = Vec::new();
+        let mut any_shattered = false;
+        let mut shells = 0usize;
+
         for i in 0..self.obstacles.len() {
             let o = &mut self.obstacles[i];
             o.crush_cooldown = (o.crush_cooldown - dt).max(0.0);
@@ -140,51 +147,94 @@ impl WorldSim {
                 self.rustle(i);
                 continue;
             }
-            let keep = (-FRICTION * dt).exp();
-            o.vel = o.vel * keep;
-            o.spin = (o.spin * keep).clamp(-MAX_SPIN, MAX_SPIN);
-            o.pos += o.vel * dt;
-            o.angle = wrap_angle(o.angle + o.spin * dt);
-            let limit = self.arena_radius - o.radius;
-            if o.pos.len() > limit {
-                let out = o.pos.normalized();
-                o.pos = out * limit;
-                o.vel += out * (-1.5 * o.vel.dot(out).max(0.0));
+            if o.vel != Vec2::ZERO || o.spin != 0.0 {
+                o.vel = o.vel * keep;
+                if o.vel.len_sq() < 1e-10 {
+                    o.vel = Vec2::ZERO;
+                }
+                o.spin = (o.spin * keep).clamp(-MAX_SPIN, MAX_SPIN);
+                if o.spin.abs() < 1e-5 {
+                    o.spin = 0.0;
+                }
+                o.pos += o.vel * dt;
+                o.angle = wrap_angle(o.angle + o.spin * dt);
+                let limit = self.arena_radius - o.radius;
+                if o.pos.len_sq() > limit * limit {
+                    let out = o.pos.normalized();
+                    o.pos = out * limit;
+                    o.vel += out * (-1.5 * o.vel.dot(out).max(0.0));
+                }
             }
             self.part_obstacles(i);
             self.press_cells(i);
-            self.press_drifters(i);
-        }
-        self.press_rim();
-        let shattered: Vec<Obstacle> = self.obstacles.iter().copied().filter(|o| o.hp <= 0.0).collect();
-        self.obstacles.retain(|o| o.hp > 0.0);
-        for o in shattered {
-            let breach = o.last_hit_dir.angle();
-            self.events.push(SimEvent::at(EVENT_SHATTER, o.pos + o.last_hit_dir * (o.radius * 0.7), o.y, o.radius, breach));
-            for side in [-1.0, 1.0] {
-                let out = Vec2::from_angle(breach + side * SPILL_ARC);
-                self.spawn_flesh(o.pos + out * (o.radius * 0.8), o.y, o.vel + out * SPILL_SPEED, SPILL_VALUE);
+            let o = self.obstacles[i];
+            if o.hp <= 0.0 {
+                any_shattered = true;
+            }
+            if o.kind == ObstacleKind::Frustule {
+                shells += 1;
+            }
+            let entry = (o.pos, o.y, o.vel, o.radius);
+            if solid_len < solid_buf.len() {
+                solid_buf[solid_len] = entry;
+                solid_len += 1;
+            } else {
+                extra_solids.push(entry);
             }
         }
-        let shells = self.obstacles.iter().filter(|o| o.kind == ObstacleKind::Frustule).count();
+        if solid_len > 0 {
+            self.press_all_drifters(&solid_buf[..solid_len], &extra_solids);
+        }
+        self.press_rim();
+        if any_shattered {
+            let mut shattered = Vec::new();
+            let mut write = 0;
+            for read in 0..self.obstacles.len() {
+                let o = self.obstacles[read];
+                if o.hp <= 0.0 {
+                    if o.kind == ObstacleKind::Frustule {
+                        shells = shells.saturating_sub(1);
+                    }
+                    shattered.push(o);
+                } else {
+                    self.obstacles[write] = o;
+                    write += 1;
+                }
+            }
+            self.obstacles.truncate(write);
+            for o in shattered {
+                let breach = o.last_hit_dir.angle();
+                self.events.push(SimEvent::at(EVENT_SHATTER, o.pos + o.last_hit_dir * (o.radius * 0.7), o.y, o.radius, breach));
+                for side in [-1.0, 1.0] {
+                    let out = Vec2::from_angle(breach + side * SPILL_ARC);
+                    self.spawn_flesh(o.pos + out * (o.radius * 0.8), o.y, o.vel + out * SPILL_SPEED, SPILL_VALUE);
+                }
+            }
+        }
         if self.mode != GameMode::Duel && shells < SHELLS && self.tick % SHELL_REGROWTH_TICKS == 0 {
             self.place_obstacle(ObstacleKind::Frustule, DepthLayer::Pelagic.y_height());
         }
         if self.tick % HEAL_TICKS == 0 {
-            let mats: Vec<usize> = (0..self.obstacles.len()).filter(|&i| self.obstacles[i].kind == ObstacleKind::Mat).collect();
-            if !mats.is_empty() {
-                let mat = mats[self.rng.usize(mats.len())];
-                self.shed_heal(mat);
+            let mat_count = self.obstacles.iter().filter(|o| o.kind == ObstacleKind::Mat).count();
+            if mat_count > 0 {
+                let pick = self.rng.usize(mat_count);
+                if let Some(mat) = self.obstacles.iter().enumerate().filter(|(_, o)| o.kind == ObstacleKind::Mat).nth(pick).map(|(idx, _)| idx) {
+                    self.shed_heal(mat);
+                }
             }
         }
     }
 
     fn rustle(&mut self, i: usize) {
         let o = self.obstacles[i];
+        if o.crush_cooldown > 0.0 {
+            return;
+        }
+        let r2 = o.radius * o.radius;
         let rushed = self.players.iter().any(|p| {
-            p.alive && (p.dash_timer > 0.0 || p.lunge > 0.0) && (p.y - o.y).abs() < LAYER_REACH && (p.pos - o.pos).len() < o.radius
+            p.alive && (p.dash_timer > 0.0 || p.lunge > 0.0) && (p.y - o.y).abs() < LAYER_REACH && (p.pos - o.pos).len_sq() < r2
         });
-        if rushed && o.crush_cooldown <= 0.0 && self.shed_heal(i) {
+        if rushed && self.shed_heal(i) {
             self.obstacles[i].crush_cooldown = RUSTLE_RELOAD;
         }
     }
@@ -202,18 +252,25 @@ impl WorldSim {
         for j in i + 1..self.obstacles.len() {
             let (left, right) = self.obstacles.split_at_mut(j);
             let (a, b) = (&mut left[i], &mut right[0]);
-            let gap = b.pos - a.pos;
-            let overlap = a.radius + b.radius - gap.len();
-            if !b.solid() || (a.y - b.y).abs() > LAYER_REACH || overlap <= 0.0 {
+            if !b.solid() || (a.y - b.y).abs() > LAYER_REACH {
                 continue;
             }
-            let normal = gap.normalized();
+            let gap = b.pos - a.pos;
+            let sum = a.radius + b.radius;
+            let d2 = gap.len_sq();
+            if d2 >= sum * sum {
+                continue;
+            }
+            let dist = d2.sqrt();
+            let overlap = sum - dist;
+            let normal = if dist > 1e-6 { gap * (1.0 / dist) } else { Vec2::new(1.0, 0.0) };
             let (wa, wb) = (1.0 / a.mass(), 1.0 / b.mass());
-            a.pos += normal * (-overlap * wa / (wa + wb));
-            b.pos += normal * (overlap * wb / (wa + wb));
+            let inv_w = 1.0 / (wa + wb);
+            a.pos += normal * (-overlap * wa * inv_w);
+            b.pos += normal * (overlap * wb * inv_w);
             let closing = (a.vel - b.vel).dot(normal);
             if closing > 0.0 {
-                let impulse = closing * 1.5 / (wa + wb);
+                let impulse = closing * 1.5 * inv_w;
                 a.vel += normal * (-impulse * wa);
                 b.vel += normal * (impulse * wb);
             }
@@ -224,7 +281,11 @@ impl WorldSim {
         for idx in 0..self.players.len() {
             let o = self.obstacles[i];
             let p = &mut self.players[idx];
-            if !p.alive || (p.y - o.y).abs() > LAYER_REACH || (p.pos - o.pos).len() > p.body.reach() + o.radius {
+            if !p.alive || (p.y - o.y).abs() > LAYER_REACH {
+                continue;
+            }
+            let limit = p.body.reach() + o.radius;
+            if (p.pos - o.pos).len_sq() > limit * limit {
                 continue;
             }
             let Some(contact) = p.body.meet_disc(o.pos, o.radius, o.vel, 1.0 / o.mass(), RESTITUTION) else { continue };
@@ -239,7 +300,7 @@ impl WorldSim {
             let o = &mut self.obstacles[i];
             o.vel += contact.impulse * (-1.0 / o.mass());
             o.roll(tangent, rub);
-            let thrown = o.vel.len() > CRUSH_SPEED * 0.8 && o.last_mover != peer;
+            let thrown = o.vel.len_sq() > (CRUSH_SPEED * 0.8) * (CRUSH_SPEED * 0.8) && o.last_mover != peer;
             let mover = o.last_mover;
             if !thrown {
                 o.last_mover = peer;
@@ -265,7 +326,7 @@ impl WorldSim {
                 self.chip(i, contact.closing * 2.0, at);
                 self.events.push(SimEvent::at(EVENT_BLOCK_CLANG, at, self.players[idx].y, contact.closing / 9.0, 0.0));
             }
-            let slammed = contact.closing > SLAM_SPEED && before.len() < contact.closing;
+            let slammed = contact.closing > SLAM_SPEED && before.len_sq() < contact.closing * contact.closing;
             if let (true, Some(bully)) = (slammed, self.knocker(idx)) {
                 self.obstacles[i].crush_cooldown = CRUSH_RELOAD;
                 let damage = slam_damage(contact.closing);
@@ -276,12 +337,23 @@ impl WorldSim {
     }
 
     fn press_rim(&mut self) {
+        let rim = self.arena_radius - RIM_TOUCH;
         for idx in 0..self.players.len() {
             let p = &self.players[idx];
+            if !p.alive {
+                continue;
+            }
+            let safe = rim - p.body.reach();
+            if safe > 0.0 && p.pos.len_sq() < safe * safe {
+                continue;
+            }
             let Some(at) = p.body.nodes.iter().map(|n| n.pos).max_by(|a, b| a.len_sq().total_cmp(&b.len_sq())) else { continue };
+            if at.len_sq() < rim * rim {
+                continue;
+            }
             let out = at.normalized();
             let closing = p.vel.dot(out);
-            if !p.alive || at.len() < self.arena_radius - RIM_TOUCH || closing < SLAM_SPEED {
+            if closing < SLAM_SPEED {
                 continue;
             }
             let Some(bully) = self.knocker(idx) else { continue };
@@ -307,32 +379,55 @@ impl WorldSim {
         landed
     }
 
-    fn press_drifters(&mut self, i: usize) {
-        let o = self.obstacles[i];
-        let expel = |pos: &mut Vec2, vel: &mut Vec2, y: f32, radius: f32| {
-            let gap = *pos - o.pos;
-            let limit = o.radius + radius;
-            if (y - o.y).abs() > LAYER_REACH || gap.len_sq() > limit * limit {
-                return;
+    fn press_all_drifters(&mut self, solids: &[(Vec2, f32, Vec2, f32)], extra: &[(Vec2, f32, Vec2, f32)]) {
+        #[inline]
+        fn expel_against(pos: &mut Vec2, vel: &mut Vec2, y: f32, radius: f32, list: &[(Vec2, f32, Vec2, f32)]) {
+            for &(opos, oy, ovel, orad) in list {
+                let gap = *pos - opos;
+                let limit = orad + radius;
+                let d2 = gap.len_sq();
+                if d2 > limit * limit || (y - oy).abs() > LAYER_REACH {
+                    continue;
+                }
+                let normal = if d2 > 1e-12 { gap * (1.0 / d2.sqrt()) } else { Vec2::new(1.0, 0.0) };
+                *pos = opos + normal * limit;
+                *vel += normal * (ovel - *vel).dot(normal).max(0.0);
             }
-            let normal = gap.normalized();
-            *pos = o.pos + normal * limit;
-            *vel += normal * (o.vel - *vel).dot(normal).max(0.0);
-        };
-        for m in self.primitives.iter_mut().filter(|m| m.active && m.captor == 0) {
-            expel(&mut m.pos, &mut m.vel, m.y, m.radius * 0.8);
         }
-        for k in self.pickups.iter_mut().filter(|k| k.captor == 0) {
-            expel(&mut k.pos, &mut k.vel, k.y, 0.2);
+        for m in self.primitives.iter_mut() {
+            if m.active && m.captor == 0 {
+                let r = m.radius * 0.8;
+                expel_against(&mut m.pos, &mut m.vel, m.y, r, solids);
+                if !extra.is_empty() {
+                    expel_against(&mut m.pos, &mut m.vel, m.y, r, extra);
+                }
+            }
+        }
+        for k in self.pickups.iter_mut() {
+            if k.captor == 0 {
+                expel_against(&mut k.pos, &mut k.vel, k.y, 0.2, solids);
+                if !extra.is_empty() {
+                    expel_against(&mut k.pos, &mut k.vel, k.y, 0.2, extra);
+                }
+            }
         }
         for b in &mut self.bombs {
-            expel(&mut b.pos, &mut b.vel, b.y, 0.1);
+            expel_against(&mut b.pos, &mut b.vel, b.y, 0.1, solids);
+            if !extra.is_empty() {
+                expel_against(&mut b.pos, &mut b.vel, b.y, 0.1, extra);
+            }
         }
     }
 
     pub(crate) fn hide_cells(&mut self) {
         for p in &mut self.players {
-            let inside = self.obstacles.iter().any(|o| !o.solid() && (o.y - p.y).abs() < LAYER_REACH && (o.pos - p.pos).len() < o.radius - 0.4);
+            let inside = self.obstacles.iter().any(|o| {
+                if o.solid() || (o.y - p.y).abs() >= LAYER_REACH {
+                    return false;
+                }
+                let r = (o.radius - 0.4).max(0.0);
+                (o.pos - p.pos).len_sq() < r * r
+            });
             p.hidden = inside && p.hit_flash < 0.2 && p.boss.is_none();
             if p.hidden {
                 p.ambush = AMBUSH_SECONDS;

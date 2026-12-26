@@ -3,8 +3,9 @@ render_mode unshaded, cull_front, blend_mix, depth_draw_always, shadows_disabled
 
 #include "res://shaders/ocean.gdshaderinc"
 
-const vec3 BOX = vec3(1.12, 0.75, 1.12);
-const vec3 HUSK = vec3(1.15, 0.82, 1.15);
+const vec3 QUARTZ_BOX = vec3(1.12, 0.75, 1.12);
+const vec3 FRUSTULE_BOX = vec3(1.12, 0.40, 1.12);
+const mat2 SPOT_STEP = mat2(vec2(-0.73739372, 0.67546318), vec2(-0.67546318, -0.73739372));
 
 const vec3 QUARTZ_FACES[11] = {
 	vec3(0.385453, 0.922727, 0.000000),
@@ -27,6 +28,7 @@ varying flat vec2 seed_cs;
 varying flat vec4 qcut0;
 varying flat vec4 qcut1;
 varying flat vec3 qcut2;
+varying flat vec3 box;
 varying vec3 local_eye;
 varying vec3 local_point;
 
@@ -55,7 +57,8 @@ void vertex() {
 		mix(0.80, 0.97, hash1(9.0 + s)) * mix(1.0, 0.70, abs(QUARTZ_FACES[9].y)),
 		mix(0.80, 0.97, hash1(10.0 + s)) * mix(1.0, 0.70, abs(QUARTZ_FACES[10].y))
 	);
-	VERTEX *= BOX;
+	box = what.x < 0.5 ? QUARTZ_BOX : FRUSTULE_BOX;
+	VERTEX *= box;
 	local_point = VERTEX;
 	vec3 e = (CAMERA_POSITION_WORLD - center) / size;
 	local_eye = vec3(e.x * frame.x + e.z * frame.y, e.y, -e.x * frame.y + e.z * frame.x);
@@ -136,9 +139,10 @@ float pores(vec2 at) {
 void fragment() {
 	vec3 dir = normalize(local_point - local_eye);
 	vec3 inv = 1.0 / dir;
-	vec3 enter = min((-BOX - local_eye) * inv, (BOX - local_eye) * inv);
+	vec3 enter = min((-box - local_eye) * inv, (box - local_eye) * inv);
 	float pixel = max(length(fwidth(dir)) * 0.7, 0.0002);
-	vec2 span = crossing(local_eye / HUSK, dir / HUSK);
+	vec3 husk = box + vec3(0.03, 0.06, 0.03);
+	vec2 span = crossing(local_eye / husk, dir / husk);
 	float t = max(max(max(enter.x, enter.y), max(enter.z, 0.0)), span.x);
 	float far = min(length(local_point - local_eye), span.y);
 	if (t > far) {
@@ -147,18 +151,18 @@ void fragment() {
 	float closest = 1e3;
 	float closest_t = t;
 	bool hit = false;
-	for (int i = 0; i < 32 && t < far; i++) {
+	for (int i = 0; i < 24 && t < far; i++) {
 		float d = field(local_eye + dir * t);
 		float ratio = d / (pixel * t);
 		if (ratio < closest) {
 			closest = ratio;
 			closest_t = t;
 		}
-		if (ratio < 0.4) {
+		if (ratio < 0.5) {
 			hit = true;
 			break;
 		}
-		t += max(d * 0.94, pixel * t * 0.40);
+		t += max(d * 0.98, pixel * t * 0.50);
 	}
 	if (!hit && closest > 1.4) {
 		discard;
@@ -172,7 +176,8 @@ void fragment() {
 	}
 	vec3 n = slope(p);
 	float facing = clamp(dot(n, -dir), 0.0, 1.0);
-	float rim = pow(1.0 - facing, 2.5);
+	float omf = 1.0 - facing;
+	float rim = omf * omf * sqrt(omf);
 	vec3 albedo;
 	vec3 through;
 	vec3 glow = vec3(0.0);
@@ -182,11 +187,11 @@ void fragment() {
 	if (what.x < 0.5) {
 		vec3 bent = refract(dir, n, 0.66);
 		float veins = 0.0;
-		for (float i = 1.0; i < 5.0; i += 1.0) {
-			vec3 inside = p + bent * i * 0.16;
-			veins += smoothstep(0.54, 0.70, grain(inside * vec3(0.55, 0.9, 0.55) + what.y)) * (1.0 - i / 5.5);
+		for (float i = 1.0; i < 4.0; i += 1.0) {
+			vec3 inside = p + bent * i * 0.20;
+			veins += smoothstep(0.54, 0.70, grain(inside * vec3(0.55, 0.9, 0.55) + what.y)) * (1.0 - i / 4.5);
 		}
-		veins *= 1.4;
+		veins *= 1.75;
 		float fleck = smoothstep(0.12, 0.05, cells(p * 1.3 + what.y));
 		float stain = smoothstep(0.30, 0.75, grain(p * 0.8 + what.y * 5.0));
 		albedo = mix(vec3(0.105, 0.105, 0.09), vec3(0.17, 0.115, 0.06), stain) * (0.35 + 1.0 * grain(p * 2.1));
@@ -202,10 +207,13 @@ void fragment() {
 		vec2 deep = p.xz + dir.xz / max(-dir.y, 0.2) * 0.30;
 		float under = pores(deep) * 0.6;
 		float spots = 0.0;
+		float a0 = what.y * 9.0;
+		vec2 sdir = vec2(cos(a0), sin(a0));
+		vec2 probe = deep * 0.6 + p.xz * 0.4;
 		for (float i = 0.0; i < 9.0; i += 1.0) {
-			float a = i * 2.4 + what.y * 9.0;
-			vec2 at = vec2(cos(a), sin(a)) * (0.22 + 0.055 * i);
-			spots = max(spots, smoothstep(0.13, 0.08, length((deep * 0.6 + p.xz * 0.4 - at) * vec2(1.0, 0.8 + 0.4 * sin(i)))));
+			vec2 at = sdir * (0.22 + 0.055 * i);
+			spots = max(spots, smoothstep(0.13, 0.08, length((probe - at) * vec2(1.0, 0.8 + 0.4 * sin(i)))));
+			sdir = SPOT_STEP * sdir;
 		}
 		float rosette = smoothstep(0.10, 0.04, r) + smoothstep(0.03, 0.0, abs(r - 0.15)) * 0.6;
 		albedo = mix(vec3(0.46, 0.40, 0.25), vec3(0.10, 0.075, 0.03), holes * 0.85);

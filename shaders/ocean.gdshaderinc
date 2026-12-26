@@ -66,7 +66,7 @@ float caustic(vec3 world, float time) {
 vec3 surroundings(vec3 dir) {
 	float up = dir.y * 0.5 + 0.5;
 	vec3 base = mix(DEEP_COLOR, SKY_COLOR * 0.55, up * up);
-	float window = smoothstep(0.55, 0.95, dot(dir, normalize(vec3(-0.15, 0.9, -0.42))));
+	float window = smoothstep(0.55, 0.95, dot(dir, vec3(-0.14940358, 0.89642146, -0.41833001)));
 	return base + vec3(0.42, 0.80, 0.80) * window * 0.8;
 }
 
@@ -75,10 +75,13 @@ vec3 lit(vec3 world, vec3 n, vec3 v, vec3 albedo, float rough, float f0, float a
 	float nl = dot(n, SUN);
 	float nv = clamp(dot(n, v), 0.02, 1.0);
 	float nh = clamp(dot(n, h), 0.0, 1.0);
-	float a2 = rough * rough * rough * rough;
+	float r2 = rough * rough;
+	float a2 = r2 * r2;
 	float denom = nh * nh * (a2 - 1.0) + 1.0;
 	float glint = a2 / (denom * denom * (rough + 0.35) * 4.0);
-	float fresnel = f0 + (1.0 - f0) * pow(1.0 - nv, 5.0);
+	float omv = 1.0 - nv;
+	float omv2 = omv * omv;
+	float fresnel = f0 + (1.0 - f0) * (omv2 * omv2 * omv);
 	vec3 sun = SUN_COLOR * (0.62 + 0.85 * caustic(world, time)) * shadow;
 	vec3 sky = mix(DEEP_COLOR * 1.4 + vec3(0.012, 0.012, 0.010), SKY_COLOR, n.y * 0.5 + 0.5) * ao;
 
@@ -87,10 +90,12 @@ vec3 lit(vec3 world, vec3 n, vec3 v, vec3 albedo, float rough, float f0, float a
 	color += sun * glint * fresnel * max(nl, 0.0) * 1.6;
 	color += surroundings(reflect(-v, n)) * fresnel * mix(1.0, 0.25, rough) * (0.25 + 0.75 * ao) * 1.5;
 
-	vec3 to_spark = ocean_spark.xyz - world;
-	float reach = 1.0 / (0.6 + dot(to_spark, to_spark) * 0.16);
-	vec3 spark_dir = normalize(to_spark);
-	color += (albedo + 0.05 + f0) * SPARK_COLOR * ocean_spark.w * reach * (0.10 + max(dot(n, spark_dir), 0.0)) * 2.2;
+	if (ocean_spark.w > 0.001) {
+		vec3 to_spark = ocean_spark.xyz - world;
+		float reach = 1.0 / (0.6 + dot(to_spark, to_spark) * 0.16);
+		vec3 spark_dir = normalize(to_spark);
+		color += (albedo + 0.05 + f0) * SPARK_COLOR * ocean_spark.w * reach * (0.10 + max(dot(n, spark_dir), 0.0)) * 2.2;
+	}
 	return color;
 }
 

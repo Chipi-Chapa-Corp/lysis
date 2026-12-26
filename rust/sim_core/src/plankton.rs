@@ -146,6 +146,46 @@ pub fn write_genes(world: &WorldSim, ahead: f32, out: &mut Vec<f32>) {
     }
 }
 
+pub struct CaptiveMeal {
+    pub captor: i32,
+    pub pos: Vec2,
+    pub digest: f32,
+    pub size: f32,
+    pub species: f32,
+}
+
+pub fn collect_meals(world: &WorldSim, out: &mut Vec<CaptiveMeal>) {
+    out.clear();
+    for m in &world.primitives {
+        if m.active && m.captor != 0 {
+            out.push(CaptiveMeal { captor: m.captor, pos: m.pos, digest: m.digest, size: m.radius, species: m.species as u8 as f32 });
+        }
+    }
+    for k in &world.pickups {
+        if k.active && k.captor != 0 {
+            out.push(CaptiveMeal { captor: k.captor, pos: k.pos, digest: k.digest, size: k.size(), species: k.look() });
+        }
+    }
+}
+
+pub fn write_cached_meals(meals: &[CaptiveMeal], peer: i32, origin: Vec2, neg_s: f32, neg_c: f32, inv_scale: f32, limit: usize, out: &mut Vec<f32>) {
+    let start = out.len();
+    let mut written = 0;
+    for m in meals {
+        if m.captor == peer {
+            let d = m.pos - origin;
+            let ax = (d.x * neg_c - d.y * neg_s) * inv_scale;
+            let ay = (d.x * neg_s + d.y * neg_c) * inv_scale;
+            out.extend_from_slice(&[ax, ay, m.digest, m.size * inv_scale, m.species]);
+            written += 1;
+            if written == limit {
+                break;
+            }
+        }
+    }
+    out.resize(start + limit * MEAL_STRIDE, 0.0);
+}
+
 pub fn write_meals(world: &WorldSim, peer: i32, limit: usize, out: &mut Vec<f32>) {
     let Some(p) = world.players.iter().find(|p| p.peer_id == peer) else { return };
     let start = out.len();

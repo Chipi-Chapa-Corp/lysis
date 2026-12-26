@@ -71,8 +71,9 @@ const STRIKE_RECOVERY_PER_CHARGE: f32 = 0.22;
 const STRIKE_FOLLOW_THROUGH: f32 = 0.18;
 const JAB_CHARGE: f32 = 0.17;
 const LIGHT_CHARGE: f32 = 0.25;
-const JAB_HEFT: f32 = 0.50;
-const FULL_HEFT: f32 = 1.90;
+const JAB_HEFT: f32 = 1.15;
+const FULL_HEFT: f32 = 2.15;
+const OVERSHOOT_HEFT: f32 = 0.75;
 const HIT_RELOAD: f32 = 0.18;
 const INTERRUPTIBLE_CHARGE: f32 = 0.05;
 const INTERRUPT_BONUS: f32 = 1.45;
@@ -228,8 +229,9 @@ impl PlayerCell {
     }
 
     fn strike_heft(&self) -> f32 {
-        let beyond_jab = ((self.commitment() - LIGHT_CHARGE) / (1.0 - LIGHT_CHARGE)).max(0.0);
-        if self.bursting() { JAB_HEFT + (FULL_HEFT - JAB_HEFT) * beyond_jab } else { 0.0 }
+        let beyond_jab = ((self.strike_charge - LIGHT_CHARGE) / (1.0 - LIGHT_CHARGE)).max(0.0);
+        let swing = JAB_HEFT + (FULL_HEFT - JAB_HEFT) * beyond_jab;
+        if self.bursting() { swing } else if self.overshooting() { swing * OVERSHOOT_HEFT } else { 0.0 }
     }
 
     fn burst_left(&self) -> f32 {
@@ -246,23 +248,21 @@ impl PlayerCell {
     }
 
     fn end_burst(&mut self) {
-        (self.lunge, self.dash_timer, self.burst_speed, self.strike_charge) = (0.0, 0.0, 0.0, 0.0);
+        (self.lunge, self.dash_timer, self.burst_speed, self.strike_charge, self.ramming) = (0.0, 0.0, 0.0, 0.0, 0.0);
     }
 
     fn whiff(&mut self) {
-        self.recovery = 0.0;
-        self.end_burst();
+        (self.recovery, self.burst_speed) = (0.0, 0.0);
     }
 
     fn connect(&mut self) {
         self.end_burst();
-        (self.lunge_cooldown, self.recovery, self.ramming) = (HIT_RELOAD, 0.0, 0.0);
+        (self.lunge_cooldown, self.recovery) = (HIT_RELOAD, 0.0);
     }
 
     fn crash_into(&mut self, foe: Vec2) {
         if self.input.free_move && (self.lunge > 0.0 || self.burst_dir.dot(foe - self.pos) > 0.0) {
             self.end_burst();
-            self.ramming = 0.0;
         }
     }
 
@@ -324,11 +324,14 @@ impl WorldSim {
                 continue;
             }
             let coil = p.lunge.min(0.0);
-            let striking = p.striking();
+            let (striking, overshooting) = (p.striking(), p.overshooting());
             p.tick_timers(dt);
             p.lunge += coil;
             if striking && p.lunge == 0.0 {
                 p.whiff();
+            }
+            if overshooting && p.ramming == 0.0 {
+                p.end_burst();
             }
 
             if !p.input.free_move && p.input.chirp && p.chirp_timer <= 0.0 {
@@ -1501,11 +1504,11 @@ mod tests {
     }
 
     #[test]
-    fn a_full_charge_wounds_at_least_two_and_a_half_times_a_jab() {
+    fn a_jab_already_hurts_and_a_full_charge_hurts_far_more() {
         let (jab, full) = (cut(1, core::f32::consts::FRAC_PI_2), cut(40, core::f32::consts::FRAC_PI_2));
-        assert!((10.0..12.0).contains(&jab) && (28.0..34.5).contains(&full) && full >= jab * 2.5, "jab {jab}, full {full}");
+        assert!((23.5..26.5).contains(&jab) && (34.0..37.0).contains(&full) && full >= jab * 1.35, "jab {jab}, full {full}");
         let [jab, full] = [1, 40].map(|held| cut(held, core::f32::consts::PI));
-        assert!(full >= jab * 2.5, "nose to nose: jab {jab}, full {full}");
+        assert!(full >= jab * 1.9, "nose to nose: jab {jab}, full {full}");
     }
 
     #[test]
@@ -1534,7 +1537,10 @@ mod tests {
     }
 
     fn whiffed(held: usize) -> WorldSim {
-        let mut sim = pool(0.0);
+        overshot(pool(0.0), held)
+    }
+
+    fn overshot(mut sim: WorldSim, held: usize) -> WorldSim {
         strike(&mut sim, held);
         while sim.players[0].lunge > 0.0 {
             act(&mut sim, Vec2::ZERO, FAR, false, false);
@@ -1548,8 +1554,9 @@ mod tests {
         for (held, least) in [(1, 1.7), (40, 2.6)] {
             let mut sim = whiffed(held);
             let p = &sim.players[0];
-            assert!(p.overshooting() && (p.recovery, p.burst_speed, p.strike_charge) == (0.0, 0.0, 0.0));
+            assert!(p.overshooting() && p.strike_charge > 0.0 && (p.recovery, p.burst_speed) == (0.0, 0.0));
             let glide = travel(&mut sim, STRIKE_FOLLOW_THROUGH, Vec2::ZERO, false).x;
+            assert_eq!((sim.players[0].ramming, sim.players[0].strike_charge), (0.0, 0.0));
             assert!((least..least + 0.6).contains(&glide), "held {held}: glided {glide}");
 
             let mut sim = whiffed(held);
@@ -1557,6 +1564,43 @@ mod tests {
             let p = &sim.players[0];
             assert!(p.dash_timer == HYDRO_SECONDS && !p.overshooting() && p.vel.normalized().dot(north) > 0.98, "{:?}", p.vel);
         }
+    }
+
+    #[test]
+    fn a_hit_in_the_overshoot_glide_still_bites() {
+        for (held, gap, least) in [(1, 7.0, 18.0), (40, 12.0, 30.0)] {
+            let mut sim = overshot(rivals(gap), held);
+            assert_eq!(sim.players[1].hp, sim.players[1].max_hp);
+            let dealt = loop {
+                let p = &sim.players[0];
+                assert!(p.lunge == 0.0 && p.ramming > 0.0, "held {held}: the glide never landed");
+                act(&mut sim, Vec2::ZERO, FAR, false, false);
+                if let Some(dealt) = pierced(&sim) {
+                    break dealt;
+                }
+            };
+            let p = &sim.players[0];
+            assert!((least..least + 3.0).contains(&dealt) && dealt < cut(held, core::f32::consts::FRAC_PI_2), "held {held} dealt {dealt}");
+            assert_eq!((p.ramming, p.strike_charge), (0.0, 0.0), "held {held}");
+        }
+    }
+
+    #[test]
+    fn a_spent_or_stunned_strike_has_no_bite_left() {
+        let mut sim = overshot(rivals(10.0), 1);
+        let touched = (0..90).filter(|_| {
+            act(&mut sim, EAST, FAR, false, false);
+            sim.players[0].body.rubs(&sim.players[1].body)
+        });
+        assert!(touched.count() > 0);
+        assert_eq!(sim.players[1].hp, sim.players[1].max_hp);
+
+        let mut sim = pool(0.0);
+        strike(&mut sim, 40);
+        sim.players[0].stun = 0.05;
+        act(&mut sim, Vec2::ZERO, FAR, false, false);
+        let p = &sim.players[0];
+        assert_eq!((p.lunge, p.ramming, p.strike_heft()), (0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -1699,11 +1743,11 @@ mod tests {
     fn a_quick_jab_interrupts_a_charging_rival_and_staggers_them() {
         let cracked = |sim: &WorldSim| sim.events.iter().any(|e| e.kind == EVENT_CHITIN_CRACK);
         let (idle, plain) = jab_into(0.0);
-        assert!((10.0..12.0).contains(&plain) && idle.players[1].stun == 0.0 && !cracked(&idle), "idle rival lost {plain}");
+        assert!((23.5..26.5).contains(&plain) && idle.players[1].stun == 0.0 && !cracked(&idle), "idle rival lost {plain}");
         let (mut sim, countered) = jab_into(0.5);
         let q = &sim.players[1];
         assert!(q.charge == 0.0 && q.was_charging && q.stun >= 0.30 && cracked(&sim), "charge {}, stun {}", q.charge, q.stun);
-        assert!((15.0..18.5).contains(&countered) && countered > plain * 1.35, "idle {plain}, charging {countered}");
+        assert!((30.0..33.5).contains(&countered) && countered > plain * 1.2, "idle {plain}, charging {countered}");
         for _ in 0..60 {
             act(&mut sim, Vec2::ZERO, FAR, false, false);
             assert!(sim.players[1].charge == 0.0 && sim.players[1].lunge == 0.0, "a held button wound up again after the interrupt");
@@ -1741,7 +1785,7 @@ mod tests {
             let (h, l) = (&sim.players[heavy], &sim.players[1 - heavy]);
             let toward = (l.pos - h.pos).normalized();
             let chip = pierced(&sim).unwrap();
-            assert!((13.0..18.0).contains(&chip) && h.hp == h.max_hp, "chip {chip}, heavy lost {}", h.max_hp - h.hp);
+            assert!((15.0..20.0).contains(&chip) && h.hp == h.max_hp, "chip {chip}, heavy lost {}", h.max_hp - h.hp);
             assert!(l.stun >= BREAKTHROUGH_STUN && l.lunge == 0.0 && h.stun == 0.0 && h.recovery == 0.0 && h.ramming == 0.0);
             assert!(h.vel.dot(toward) > 0.0 && l.vel.dot(toward) > h.vel.dot(toward) + 5.0, "heavy {:?}, light {:?}", h.vel, l.vel);
         }

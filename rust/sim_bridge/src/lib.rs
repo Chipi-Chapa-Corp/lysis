@@ -17,6 +17,9 @@ pub struct PrimordialSim {
     plume: Vec<u8>,
     fluid_bytes: PackedByteArray,
     fluid_zeroed: bool,
+    fluid_gen: u64,
+    meals_tick: u64,
+    captive_meals: Vec<plankton::CaptiveMeal>,
 }
 
 const MEAL_SLOTS: usize = 6;
@@ -37,6 +40,9 @@ impl INode for PrimordialSim {
             plume: Vec::new(),
             fluid_bytes,
             fluid_zeroed: true,
+            fluid_gen: u64::MAX,
+            meals_tick: u64::MAX,
+            captive_meals: Vec::new(),
         }
     }
 }
@@ -46,6 +52,8 @@ impl PrimordialSim {
     #[func]
     fn reset(&mut self, seed: i64, mode: i32) {
         self.world = WorldSim::new(seed as u64, GameMode::from_u8(mode.clamp(0, 3) as u8));
+        self.fluid_gen = u64::MAX;
+        self.meals_tick = u64::MAX;
     }
 
     #[func]
@@ -532,7 +540,11 @@ impl PrimordialSim {
         }
         self.instances.extend_from_slice(&body.wounds);
         self.instances.extend_from_slice(&body.cracks);
-        write_meals(&self.world, peer_id, MEAL_SLOTS, &mut self.instances);
+        if self.meals_tick != self.world.tick {
+            self.meals_tick = self.world.tick;
+            plankton::collect_meals(&self.world, &mut self.captive_meals);
+        }
+        plankton::write_cached_meals(&self.captive_meals, peer_id, origin, neg_s, neg_c, inv_scale, MEAL_SLOTS, &mut self.instances);
         for tail in &body.tails {
             self.instances.push(tail.level as f32);
             for point in &tail.points {
@@ -683,10 +695,16 @@ impl PrimordialSim {
             if !self.fluid_zeroed {
                 self.fluid_bytes.as_mut_slice().fill(0);
                 self.fluid_zeroed = true;
+                self.fluid_gen = u64::MAX;
             }
             return self.fluid_bytes.clone();
         }
+        let epoch = self.world.fluid.generation();
+        if !self.fluid_zeroed && self.fluid_gen == epoch {
+            return self.fluid_bytes.clone();
+        }
         self.fluid_zeroed = false;
+        self.fluid_gen = epoch;
         self.world.fluid.write_velocities(self.fluid_bytes.as_mut_slice());
         self.fluid_bytes.clone()
     }

@@ -21,7 +21,7 @@ impl SpatialHash {
 
     #[inline]
     fn hash_cell(cx: i32, cy: i32) -> usize {
-        let h = (cx.wrapping_mul(73856093)) ^ (cy.wrapping_mul(19349663));
+        let h = cx.wrapping_mul(73856093).wrapping_add(cy.wrapping_mul(19349663));
         (h as usize) & (BUCKETS - 1)
     }
 

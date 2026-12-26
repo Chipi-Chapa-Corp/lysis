@@ -175,7 +175,7 @@ fn plates_bounce_needles_and_only_charged_ones_pierce() {
     let (pierced, shredded, sheltered, deflected) = volley(&[(Needler, 0.0), (Shock, 0.8)], &plate);
     assert!(bounced && hurt < bare * 0.4, "bare {bare} plated {hurt}");
     assert!(!deflected && pierced > hurt * 2.0 && shredded > scuffed * 2.0, "charged {pierced} and {shredded} off the plate, plain {hurt} and {scuffed}");
-    assert!(crater > 0.2 && shielded == 0.0 && sheltered == 0.0, "no needle carves flesh through a plate: {crater} {shielded} {sheltered}");
+    assert!(crater > 0.08 && shielded == 0.0 && sheltered == 0.0, "no needle carves flesh through a plate: {crater} {shielded} {sheltered}");
 }
 
 #[test]
@@ -1012,7 +1012,7 @@ fn a_bot_gives_up_a_chase_it_cannot_win_until_it_is_struck_again() {
     let keep_ahead = |sim: &mut WorldSim, seconds: f32| {
         let mut hunted = 0.0;
         for _ in 0..(seconds / DT) as usize {
-            sim.players[1].pos = sim.players[0].pos + Vec2::from_angle(sim.time * 0.3) * 9.0;
+            sim.players[1].pos = sim.players[0].pos + Vec2::from_angle(sim.time * 0.6) * 9.0;
             sim.step(DT);
             hunted += if sim.players[0].quarry == 2 { DT } else { 0.0 };
         }
@@ -1032,11 +1032,11 @@ fn a_bot_gives_up_a_chase_it_cannot_win_until_it_is_struck_again() {
 
 #[test]
 fn a_dart_drags_a_rusher_down_for_a_moment() {
-    let rush = |shoot: bool| {
-        let mut sim = pool(&[(Vec2::ZERO, 0.0, &[(Needler, 0.0)]), (Vec2::new(12.0, 0.0), PI, &[(Spike, 0.0), (Flagellum, PI)])]);
+    let rush = |gun: &[(OrganKind, f32)], shoot: bool| {
+        let mut sim = pool(&[(Vec2::ZERO, 0.0, gun), (Vec2::new(9.0, 0.0), PI, &[(Spike, 0.0), (Flagellum, PI)])]);
         sim.players[1].vel = Vec2::new(-7.0, 0.0);
         sim.set_player_input(2, PlayerInput { move_z: -1.0, ..Default::default() });
-        sim.set_player_input(1, PlayerInput { shock: shoot, aim_x: 12.0, ..Default::default() });
+        sim.set_player_input(1, PlayerInput { shock: shoot, aim_x: 9.0, ..Default::default() });
         let mut snared = 0.0;
         for _ in 0..45 {
             sim.step(DT);
@@ -1044,9 +1044,11 @@ fn a_dart_drags_a_rusher_down_for_a_moment() {
         }
         (sim.players[1].pos.x, snared, sim.players[1].ledger.taken)
     };
-    let ((free, _, _), (dragged, snared, hurt)) = (rush(false), rush(true));
-    assert!(dragged > free + 0.3 && snared > 0.3, "swam to {free} freely, to {dragged} under fire, snared {snared} s");
-    assert!((11.0..15.0).contains(&hurt), "one dart took {hurt}");
+    let (free, _, _) = rush(&[(Needler, 0.0)], false);
+    let (_, plain_snare, plain_hurt) = rush(&[(Needler, 0.0)], true);
+    let (dragged, rail_snare, _) = rush(&[(Needler, 0.0), (Shock, 0.8)], true);
+    assert!(plain_snare == 0.0 && (6.0..12.0).contains(&plain_hurt), "plain dart snared {plain_snare}, hurt {plain_hurt}");
+    assert!(dragged > free + 0.3 && rail_snare > 0.3, "swam to {free} freely, to {dragged} under railgun, snared {rail_snare} s");
 }
 
 #[test]

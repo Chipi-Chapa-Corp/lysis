@@ -66,7 +66,7 @@ impl Harm {
     const fn cavity(self) -> f32 {
         match self {
             Self::Pierce => 2.50,
-            Self::Dart => 2.25,
+            Self::Dart => 1.35,
             Self::Bite => 2.0,
             _ => 1.40,
         }

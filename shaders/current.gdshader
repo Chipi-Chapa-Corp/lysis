@@ -6,8 +6,8 @@ render_mode unshaded, blend_add, depth_draw_never, cull_disabled, shadows_disabl
 uniform sampler2D velocity : filter_linear, repeat_disable;
 uniform float extent = 72.0;
 
-const int STEPS = 4;
-const float STEP = 0.60;
+const int STEPS = 3;
+const float STEP = 0.78;
 
 varying vec3 world;
 

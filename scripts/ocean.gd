@@ -42,6 +42,11 @@ var _recoil: Vector3 = Vector3.ZERO
 var _recoil_speed: Vector3 = Vector3.ZERO
 var _distance: float = 21.0
 var _flow_timer: float = 1.0
+var _plume_timer: float = 1.0
+var _last_phys_frame: int = -1
+var _arena_cache: Vector3 = Vector3(-1.0, -1.0, -1.0)
+var _follow_vel: Vector2 = Vector2.ZERO
+var _follow_ready: bool = false
 
 
 func _ready() -> void:
@@ -122,8 +127,8 @@ func _place(mesh: Mesh, material: Material) -> MeshInstance3D:
 func _build_water() -> void:
 	var ground := PlaneMesh.new()
 	ground.size = Vector2(190.0, 190.0)
-	ground.subdivide_width = 112
-	ground.subdivide_depth = 112
+	ground.subdivide_width = 72
+	ground.subdivide_depth = 72
 	_seabed = _material("res://shaders/seabed.gdshader")
 	_place(ground, _seabed).position.y = SEABED_DEPTH
 
@@ -220,22 +225,31 @@ func sync_state(sim: Node, ahead: float, delta: float) -> void:
 	_fill(_plankton, sim.call("get_plankton_buffer", ahead), PLANKTON_CAPACITY)
 	_fill(_obstacles, sim.call("get_obstacles_buffer", false, ahead), OBSTACLE_CAPACITY)
 	_fill(_mats, sim.call("get_obstacles_buffer", true, ahead), OBSTACLE_CAPACITY)
-	_fill(_waves, sim.call("get_waves_buffer"), WAVE_CAPACITY)
-	_fill(_holes, sim.call("get_holes_buffer"), WAVE_CAPACITY)
+	var pframe := Engine.get_physics_frames()
+	if pframe != _last_phys_frame:
+		_last_phys_frame = pframe
+		_fill(_waves, sim.call("get_waves_buffer"), WAVE_CAPACITY)
+		_fill(_holes, sim.call("get_holes_buffer"), WAVE_CAPACITY)
 	_fill(_debris, sim.call("get_debris_buffer", false), DEBRIS_CAPACITY)
 	_fill(_ichor, sim.call("get_debris_buffer", true), DEBRIS_CAPACITY)
 	_torn.sync_state(sim.call("get_genes_flat", ahead), delta)
 	_flow_timer += delta
-	if _flow_timer >= 0.016:
-		_flow_timer = 0.0
+	if _flow_timer >= 0.015:
+		_flow_timer = fmod(_flow_timer, 0.015)
 		_flow_field.set_data(FLOW_SIZE, FLOW_SIZE, false, Image.FORMAT_RGF, sim.call("get_fluid_velocities"))
 		_flow.update(_flow_field)
 	_current.position = Vector3(focus.x, focus.y - 0.9, focus.z)
+	var had_plume := _plume.visible
 	_plume.visible = sim.call("has_plume")
 	if _plume.visible:
-		_plume.position = focus
-		_plume_field.set_data(PLUME_SIZE, PLUME_SIZE, false, Image.FORMAT_RG8, sim.call("get_plume", at, focus.y))
-		_density.update(_plume_field)
+		_plume_timer += delta
+		if not had_plume or _plume_timer >= 0.033 or _plume.position.distance_squared_to(focus) > 16.0:
+			_plume_timer = 0.0
+			_plume.position = focus
+			_plume_field.set_data(PLUME_SIZE, PLUME_SIZE, false, Image.FORMAT_RG8, sim.call("get_plume", at, focus.y))
+			_density.update(_plume_field)
+	else:
+		_plume_timer = 1.0
 
 
 func current_at(place: Vector2) -> Vector2:
@@ -245,6 +259,10 @@ func current_at(place: Vector2) -> Vector2:
 
 
 func set_arena(radius: float, shore: float, drying: float) -> void:
+	var next := Vector3(radius, shore, drying)
+	if next == _arena_cache:
+		return
+	_arena_cache = next
 	_seabed.set_shader_parameter("arena_radius", radius)
 	_seabed.set_shader_parameter("shore_radius", shore)
 	_seabed.set_shader_parameter("drying", drying)
@@ -259,17 +277,24 @@ func punch(push: Vector2) -> void:
 
 
 func follow(target: Vector3, velocity: Vector2, size: float, sight: float, close_up: bool, delta: float) -> void:
-	var lead := Vector3(velocity.x, 0.0, velocity.y) * (0.0 if close_up else 0.28)
-	var bulk := maxf(size / STARTING_SIZE, 0.8)
-	var wanted := 10.5 * bulk if close_up else 20.5 * (0.45 + 0.55 * bulk) * (1.0 + 0.10 * minf(sight, 3.0)) + minf(velocity.length() * 0.32, 5.0)
-	_distance = lerpf(_distance, wanted, 1.0 - exp(-delta * (5.0 if close_up else 1.6)))
-	if focus.distance_to(target) > 25.0:
+	var dt := minf(delta, 0.05)
+	if not _follow_ready or focus.distance_to(target) > 25.0:
 		focus = target
-	focus = focus.lerp(target + lead, 1.0 - exp(-delta * 6.5))
-	_shake = maxf(0.0, _shake - delta * 2.4)
-	var tremor := Vector3(randf_range(-1.0, 1.0), 0.0, randf_range(-1.0, 1.0)) * _shake * _shake * 0.5
-	_recoil_speed += (_recoil * -240.0 - _recoil_speed * 16.0) * delta
-	_recoil += _recoil_speed * delta
+		_follow_vel = velocity
+		_follow_ready = true
+	_follow_vel = _follow_vel.lerp(velocity, 1.0 - exp(-dt * 12.0))
+	var lead := Vector3(_follow_vel.x, 0.0, _follow_vel.y) * (0.0 if close_up else 0.28)
+	var bulk := maxf(size / STARTING_SIZE, 0.8)
+	var wanted := 10.5 * bulk if close_up else 20.5 * (0.45 + 0.55 * bulk) * (1.0 + 0.10 * minf(sight, 3.0)) + minf(_follow_vel.length() * 0.32, 5.0)
+	_distance = lerpf(_distance, wanted, 1.0 - exp(-dt * (5.0 if close_up else 1.6)))
+	focus = focus.lerp(target + lead, 1.0 - exp(-dt * 6.5))
+	_shake = maxf(0.0, _shake - dt * 2.4)
+	var tremor := Vector3(randf_range(-1.0, 1.0), 0.0, randf_range(-1.0, 1.0)) * _shake * _shake * 0.5 if _shake > 0.0 else Vector3.ZERO
+	var steps := 2 if dt > 0.016 else 1
+	var step_dt := dt / float(steps)
+	for _s in steps:
+		_recoil_speed += (_recoil * -240.0 - _recoil_speed * 16.0) * step_dt
+		_recoil += _recoil_speed * step_dt
 	var shift := (Vector3(-0.2, 0.0, 0.0) if close_up else Vector3.ZERO) + _recoil
 	camera.position = focus + shift + VANTAGE * _distance * zoom + tremor
 	camera.look_at(focus + shift + tremor, Vector3.UP)

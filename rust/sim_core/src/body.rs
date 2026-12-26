@@ -217,12 +217,11 @@ pub fn rest_outlines() -> &'static [Vec2; NODES] {
 }
 
 #[inline]
-fn fast_rcp(x: f32) -> f32 {
+fn approx_rcp(x: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use core::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
-        let r = _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)));
-        r * (2.0 - x * r)
+        _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -233,10 +232,10 @@ fn fast_rcp(x: f32) -> f32 {
 #[inline]
 fn fast_clamped_atan2(y: f32, x: f32) -> f32 {
     const TAN_MAX_FLEX: f32 = 0.5463025;
-    if x <= 0.0 || y.abs() >= x * TAN_MAX_FLEX {
+    if x <= 1e-6 {
         return MAX_FLEX.copysign(y);
     }
-    let t = y * fast_rcp(x);
+    let t = (y * approx_rcp(x)).clamp(-TAN_MAX_FLEX, TAN_MAX_FLEX);
     let t2 = t * t;
     t * (0.9998660 + t2 * (-0.3302995 + t2 * 0.1801410))
 }
@@ -956,73 +955,190 @@ impl SoftBody {
         self.core.pos += (self.core.pos - com).perp() * angle;
     }
 
-    fn apply_forces(&mut self, drive: &Drive, fluid: &mut FluidGrid, h: f32, sc: &StepConstants, ac: &mut ActorCache) {
+    fn apply_forces(
+        &mut self,
+        drive: &Drive,
+        fluid: &mut FluidGrid,
+        h: f32,
+        sc: &StepConstants,
+        ac: &mut ActorCache,
+        tail_flow: &[[Vec2; TAIL_POINTS]],
+        tail_push: &mut [[Vec2; TAIL_POINTS]],
+    ) {
         if ac.scale_moving {
             self.scale += (self.target_scale - self.scale) * sc.scale_alpha;
             self.rebuild_rest();
+            ac.refresh_rest(self, sc);
         }
 
         let (angle_s, angle_c) = self.angle.sin_cos();
         let forward = Vec2::new(angle_c, angle_s);
         let steer = ((drive.steer * drive.vigor * CILIA_TOP_SPIN - self.spin) * (1.0 / CILIA_GIVE)).clamp(-1.0, 1.0) * ac.effort;
 
-        let mut edge_normals = [Vec2::ZERO; NODES];
-        let mut leverage = 0.0;
-        let mut resistance = Vec2::ZERO;
-        let com = self.com;
-        for i in 0..NODES {
-            let a = self.nodes[i].pos;
-            let b = self.nodes[(i + 1) % NODES].pos;
-            let n = -(b - a).perp();
-            edge_normals[i] = n;
-            leverage += cross((a + b) * 0.5 - com, n.perp());
-        }
-
-        let cilia_spin = steer * CILIA_TORQUE * self.mass / leverage;
         let cilia_thrust = ac.throttle * ac.paddling / (HALF_LENGTH * 4.0 * self.scale);
         let visc_h = drive.viscosity * h;
         let calm = fluid.calm_water;
+        let mut resistance = Vec2::ZERO;
 
-        for (i, scaled_normal) in edge_normals.into_iter().enumerate() {
-            let j = (i + 1) % NODES;
-            let len_sq = scaled_normal.len_sq();
-            let (length, inv_len) = if len_sq > 1e-10 {
-                let inv = fast_inv_sqrt(len_sq);
-                (len_sq * inv, inv)
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use core::arch::x86_64::*;
+            let mut px = [0.0_f32; NODES + 1];
+            let mut py = [0.0_f32; NODES + 1];
+            let mut vx = [0.0_f32; NODES + 1];
+            let mut vy = [0.0_f32; NODES + 1];
+            let mut fx = [0.0_f32; NODES];
+            let mut fy = [0.0_f32; NODES];
+            for i in 0..NODES {
+                px[i] = self.nodes[i].pos.x;
+                py[i] = self.nodes[i].pos.y;
+                vx[i] = self.nodes[i].vel.x;
+                vy[i] = self.nodes[i].vel.y;
+                if !calm {
+                    fx[i] = ac.edge_flow[i].x;
+                    fy[i] = ac.edge_flow[i].y;
+                }
+            }
+            px[NODES] = px[0];
+            py[NODES] = py[0];
+            vx[NODES] = vx[0];
+            vy[NODES] = vy[0];
+
+            let cilia_spin = if steer != 0.0 {
+                let mut area2 = 0.0;
+                for i in 0..NODES {
+                    area2 += px[i] * py[i + 1] - py[i] * px[i + 1];
+                }
+                steer * CILIA_TORQUE * self.mass / area2
             } else {
-                (1e-5, 1e5)
+                0.0
             };
-            let normal = scaled_normal * inv_len;
-            let tangent = normal.perp();
-            let edge_vel = (self.nodes[i].vel + self.nodes[j].vel) * 0.5;
-            let (cell_i, cell_w, flow) = if calm {
-                (0, [0.0; 4], Vec2::ZERO)
+
+            let mut push_x = [0.0_f32; NODES];
+            let mut push_y = [0.0_f32; NODES];
+            let mut drag_x = [0.0_f32; NODES];
+            let mut drag_y = [0.0_f32; NODES];
+
+            unsafe {
+                let vhalf = _mm256_set1_ps(0.5);
+                let veps = _mm256_set1_ps(1e-10);
+                let vzero = _mm256_setzero_ps();
+                let vsign = _mm256_set1_ps(-0.0);
+                let vone = _mm256_set1_ps(1.0);
+                let vsuction = _mm256_set1_ps(SUCTION_SHARE);
+                let vpress = _mm256_set1_ps(PRESSURE_DRAG);
+                let vvisc_n = _mm256_set1_ps(VISCOUS_NORMAL_DRAG);
+                let vskin = _mm256_set1_ps(SKIN_DRAG);
+                let vvisc_h = _mm256_set1_ps(visc_h);
+                let vcspin = _mm256_set1_ps(cilia_spin);
+                let vcthrust = _mm256_set1_ps(cilia_thrust);
+                let vfwd_x = _mm256_set1_ps(forward.x);
+                let vfwd_y = _mm256_set1_ps(forward.y);
+                let vh = _mm256_set1_ps(h);
+
+                let mut i = 0;
+                while i < NODES {
+                    let dx = _mm256_sub_ps(_mm256_loadu_ps(px.as_ptr().add(i + 1)), _mm256_loadu_ps(px.as_ptr().add(i)));
+                    let dy = _mm256_sub_ps(_mm256_loadu_ps(py.as_ptr().add(i + 1)), _mm256_loadu_ps(py.as_ptr().add(i)));
+                    let snx = dy;
+                    let sny = _mm256_xor_ps(dx, vsign);
+                    let len_sq = _mm256_max_ps(_mm256_fmadd_ps(snx, snx, _mm256_mul_ps(sny, sny)), veps);
+                    let inv_len0 = _mm256_rsqrt_ps(len_sq);
+                    let inv_len = _mm256_mul_ps(inv_len0, _mm256_fnmadd_ps(_mm256_mul_ps(vhalf, len_sq), _mm256_mul_ps(inv_len0, inv_len0), _mm256_set1_ps(1.5)));
+                    let length = _mm256_mul_ps(len_sq, inv_len);
+                    let nx = _mm256_mul_ps(snx, inv_len);
+                    let ny = _mm256_mul_ps(sny, inv_len);
+                    let tx = _mm256_xor_ps(ny, vsign);
+                    let ty = nx;
+
+                    let evx = _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(vx.as_ptr().add(i)), _mm256_loadu_ps(vx.as_ptr().add(i + 1))), vhalf);
+                    let evy = _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(vy.as_ptr().add(i)), _mm256_loadu_ps(vy.as_ptr().add(i + 1))), vhalf);
+                    let sx = if calm { evx } else { _mm256_sub_ps(evx, _mm256_loadu_ps(fx.as_ptr().add(i))) };
+                    let sy = if calm { evy } else { _mm256_sub_ps(evy, _mm256_loadu_ps(fy.as_ptr().add(i))) };
+
+                    let slip_n = _mm256_fmadd_ps(sx, nx, _mm256_mul_ps(sy, ny));
+                    let slip_t = _mm256_fmadd_ps(sx, tx, _mm256_mul_ps(sy, ty));
+                    let face = _mm256_blendv_ps(vsuction, vone, _mm256_cmp_ps(slip_n, vzero, _CMP_GT_OQ));
+                    let rough = _mm256_loadu_ps(ac.edge_rough.as_ptr().add(i));
+                    let inv_em = _mm256_loadu_ps(self.inv_edge_mass.as_ptr().add(i));
+                    let wetted = _mm256_mul_ps(_mm256_mul_ps(length, rough), vvisc_h);
+                    let abs_sn = _mm256_andnot_ps(vsign, slip_n);
+                    let rn = _mm256_mul_ps(_mm256_mul_ps(_mm256_fmadd_ps(vpress, abs_sn, vvisc_n), face), wetted);
+                    let rt = _mm256_mul_ps(vskin, wetted);
+                    let kn = _mm256_mul_ps(_mm256_xor_ps(slip_n, vsign), _mm256_mul_ps(rn, _mm256_rcp_ps(_mm256_fmadd_ps(rn, inv_em, vone))));
+                    let kt = _mm256_mul_ps(_mm256_xor_ps(slip_t, vsign), _mm256_mul_ps(rt, _mm256_rcp_ps(_mm256_fmadd_ps(rt, inv_em, vone))));
+
+                    let drx = _mm256_fmadd_ps(nx, kn, _mm256_mul_ps(tx, kt));
+                    let dry = _mm256_fmadd_ps(ny, kn, _mm256_mul_ps(ty, kt));
+                    let t_dot_f = _mm256_fmadd_ps(tx, vfwd_x, _mm256_mul_ps(ty, vfwd_y));
+                    let c_mag = _mm256_mul_ps(_mm256_fmadd_ps(vcthrust, t_dot_f, vcspin), _mm256_mul_ps(length, vh));
+                    let pshx = _mm256_fmadd_ps(tx, c_mag, drx);
+                    let pshy = _mm256_fmadd_ps(ty, c_mag, dry);
+
+                    _mm256_storeu_ps(drag_x.as_mut_ptr().add(i), drx);
+                    _mm256_storeu_ps(drag_y.as_mut_ptr().add(i), dry);
+                    _mm256_storeu_ps(push_x.as_mut_ptr().add(i), pshx);
+                    _mm256_storeu_ps(push_y.as_mut_ptr().add(i), pshy);
+                    i += 8;
+                }
+            }
+            for i in 0..NODES {
+                let j = (i + 1) % NODES;
+                resistance.x += drag_x[i];
+                resistance.y += drag_y[i];
+                let push = Vec2::new(push_x[i], push_y[i]);
+                self.nodes[i].vel += push * (0.5 * self.inv_mass[i]);
+                self.nodes[j].vel += push * (0.5 * self.inv_mass[j]);
+                if !calm {
+                    ac.edge_push[i] += -push;
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let cilia_spin = if steer != 0.0 {
+                let mut area2 = 0.0;
+                for i in 0..NODES {
+                    area2 += cross(self.nodes[i].pos, self.nodes[(i + 1) % NODES].pos);
+                }
+                steer * CILIA_TORQUE * self.mass / area2
             } else {
-                let mid = (self.nodes[i].pos + self.nodes[j].pos) * 0.5;
-                let (ci, cw) = fluid.locate_weights(mid);
-                (ci, cw, fluid.sample_at(ci, cw))
+                0.0
             };
-            let slip = edge_vel - flow;
-            let inv_em = self.inv_edge_mass[i];
+            for i in 0..NODES {
+                let j = (i + 1) % NODES;
+                let scaled_normal = -(self.nodes[j].pos - self.nodes[i].pos).perp();
+                let len_sq = scaled_normal.len_sq();
+                let (length, inv_len) = if len_sq > 1e-10 {
+                    let inv = fast_inv_sqrt(len_sq);
+                    (len_sq * inv, inv)
+                } else {
+                    (1e-5, 1e5)
+                };
+                let normal = scaled_normal * inv_len;
+                let tangent = normal.perp();
+                let edge_vel = (self.nodes[i].vel + self.nodes[j].vel) * 0.5;
+                let slip = if calm { edge_vel } else { edge_vel - ac.edge_flow[i] };
+                let inv_em = self.inv_edge_mass[i];
 
-            let slip_n = slip.dot(normal);
-            let slip_t = slip.dot(tangent);
-            let face = if slip_n > 0.0 { 1.0 } else { SUCTION_SHARE };
-            let roughness = if self.armored[i] && self.armored[j] { ARMOR_ROUGHNESS } else { 1.0 };
-            let wetted = length * roughness * visc_h;
-            let resist_n = (PRESSURE_DRAG * slip_n.abs() + VISCOUS_NORMAL_DRAG) * face * wetted;
-            let resist_t = SKIN_DRAG * wetted;
-            let drag = normal * (-slip_n * resist_n * fast_rcp(1.0 + resist_n * inv_em))
-                + tangent * (-slip_t * resist_t * fast_rcp(1.0 + resist_t * inv_em));
+                let slip_n = slip.dot(normal);
+                let slip_t = slip.dot(tangent);
+                let face = if slip_n > 0.0 { 1.0 } else { SUCTION_SHARE };
+                let wetted = length * ac.edge_rough[i] * visc_h;
+                let resist_n = (PRESSURE_DRAG * slip_n.abs() + VISCOUS_NORMAL_DRAG) * face * wetted;
+                let resist_t = SKIN_DRAG * wetted;
+                let drag = normal * (-slip_n * resist_n * approx_rcp(1.0 + resist_n * inv_em))
+                    + tangent * (-slip_t * resist_t * approx_rcp(1.0 + resist_t * inv_em));
 
-            let cilia = tangent * ((cilia_spin + cilia_thrust * tangent.dot(forward)) * length * h);
+                let cilia = tangent * ((cilia_spin + cilia_thrust * tangent.dot(forward)) * length * h);
 
-            resistance += drag;
-            let push = drag + cilia;
-            self.nodes[i].vel += push * (0.5 * self.inv_mass[i]);
-            self.nodes[j].vel += push * (0.5 * self.inv_mass[j]);
-            if !calm {
-                fluid.push_at(cell_i, cell_w, -push);
+                resistance += drag;
+                let push = drag + cilia;
+                self.nodes[i].vel += push * (0.5 * self.inv_mass[i]);
+                self.nodes[j].vel += push * (0.5 * self.inv_mass[j]);
+                if !calm {
+                    ac.edge_push[i] += -push;
+                }
             }
         }
 
@@ -1073,9 +1189,11 @@ impl SoftBody {
 
         if !self.tails.is_empty() {
             let carried = if ac.roams { self.vel } else { Vec2::ZERO };
+            let tail_base = ac.tail_fluid_offset;
             for (k, tail) in self.tails.iter_mut().enumerate() {
                 tail.phase += ac.tail_phase_step;
                 let (axial, normal) = ac.tail_drag[k];
+                let cached = k < ac.tail_count;
                 for i in 1..TAIL_POINTS {
                     let ahead = tail.points[(i + 1).min(TAIL_POINTS - 1)].pos;
                     let diff = ahead - tail.points[i - 1].pos;
@@ -1087,6 +1205,12 @@ impl SoftBody {
                         let slip = p.vel - carried;
                         let (along, across) = (slip.dot(axis), slip.dot(side));
                         p.vel += axis * (-along * axial) + side * (-across * normal);
+                    } else if cached {
+                        let slip = p.vel - carried - tail_flow[tail_base + k][i];
+                        let (along, across) = (slip.dot(axis), slip.dot(side));
+                        let dv = axis * (-along * axial) + side * (-across * normal);
+                        p.vel += dv;
+                        tail_push[tail_base + k][i] += dv * -p.mass;
                     } else {
                         let (ci, cw) = fluid.locate_weights(p.pos);
                         let slip = p.vel - carried - fluid.sample_at(ci, cw);
@@ -1156,91 +1280,255 @@ impl SoftBody {
         }
     }
 
-    fn solve_shape(&mut self, drive: &Drive, sc: &StepConstants, ac: &ActorCache) {
-        let edge_comp = sc.edge_compliance;
-        for i in 0..NODES {
-            let j = (i + 1) % NODES;
-            let rest = self.rest_edge[i];
-            let (wi, wj) = (self.inv_mass[i], self.inv_mass[j]);
-            let push = link(self.nodes[i].pos, self.nodes[j].pos, wi, wj, rest, edge_comp);
-            self.nodes[i].pos += push * wi;
-            self.nodes[j].pos += push * -wj;
-        }
+    fn solve_shape(&mut self, drive: &Drive, sc: &StepConstants, ac: &ActorCache) -> bool {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let (angle_s, angle_c) = self.solve_shape_avx2(sc, ac);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        let (angle_s, angle_c) = {
+            for i in 0..NODES {
+                let j = (i + 1) % NODES;
+                let d = self.nodes[j].pos - self.nodes[i].pos;
+                let d2 = d.len_sq();
+                let factor = if d2 > 1e-12 {
+                    (1.0 - self.rest_edge[i] * fast_inv_sqrt(d2)) * ac.edge_inv_denom[i]
+                } else {
+                    0.0
+                };
+                let push = d * factor;
+                self.nodes[i].pos += push * self.inv_mass[i];
+                self.nodes[j].pos += push * -self.inv_mass[j];
+            }
 
-        let mut area2 = 0.0;
-        let mut gradient = [Vec2::ZERO; NODES];
-        let mut denominator = 0.0;
-        for i in 0..NODES {
-            let prev = self.nodes[(i + NODES - 1) % NODES].pos;
-            let cur = self.nodes[i].pos;
-            let next = self.nodes[(i + 1) % NODES].pos;
-            area2 += cross(cur, next);
-            let g = (next - prev).perp() * -0.5;
-            gradient[i] = g;
-            denominator += g.len_sq() * self.inv_mass[i];
-        }
-        let excess = area2 * 0.5 - self.rest_area_cached;
-        let lambda = -excess / (denominator + sc.area_compliance);
-        for i in 0..NODES {
-            self.nodes[i].pos += gradient[i] * (lambda * self.inv_mass[i]);
-        }
+            let mut area2 = 0.0;
+            let mut gradient = [Vec2::ZERO; NODES];
+            let mut denominator = 0.0;
+            for i in 0..NODES {
+                let prev = self.nodes[(i + NODES - 1) % NODES].pos;
+                let cur = self.nodes[i].pos;
+                let next = self.nodes[(i + 1) % NODES].pos;
+                area2 += cross(cur, next);
+                let g = (next - prev).perp() * -0.5;
+                gradient[i] = g;
+                denominator += g.len_sq() * self.inv_mass[i];
+            }
+            let excess = area2 * 0.5 - self.rest_area_cached;
+            let lambda = -excess * approx_rcp(denominator + sc.area_compliance);
+            for i in 0..NODES {
+                self.nodes[i].pos += gradient[i] * (lambda * self.inv_mass[i]);
+            }
 
-        self.solve_rest_pose(sc);
-        self.measure();
+            self.solve_rest_pose(ac)
+        };
         if !self.tails.is_empty() {
-            self.solve_tails(drive, sc, ac);
+            self.solve_tails(drive, sc, ac, angle_s, angle_c)
+        } else {
+            false
         }
     }
 
-    fn solve_rest_pose(&mut self, sc: &StepConstants) {
-        let (soft, plated) = (sc.soft_pull, sc.plated_pull);
-        let mut pull = [0.0_f32; NODES];
-        let mut rates = [0.0_f32; NODES];
-        let mut total = 0.0;
-        for i in 0..NODES {
-            let r = if self.armored[i] { plated } else { soft };
-            rates[i] = r;
-            let p = self.nodes[i].mass * r;
-            pull[i] = p;
-            total += p;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    fn solve_shape_avx2(&mut self, sc: &StepConstants, ac: &ActorCache) -> (f32, f32) {
+        use core::arch::x86_64::*;
+
+        #[inline]
+        unsafe fn hsum256(v: __m256) -> f32 {
+            unsafe {
+                let hi = _mm256_extractf128_ps(v, 1);
+                let lo = _mm256_castps256_ps128(v);
+                let s = _mm_add_ps(lo, hi);
+                let shuf = _mm_movehdup_ps(s);
+                let s2 = _mm_add_ps(s, shuf);
+                let s3 = _mm_add_ss(s2, _mm_movehl_ps(shuf, s2));
+                _mm_cvtss_f32(s3)
+            }
         }
-        let inv_total = 1.0 / total;
-        let (mut center, mut rest_center) = (Vec2::ZERO, Vec2::ZERO);
+
+        let mut px = [0.0_f32; NODES + 2];
+        let mut py = [0.0_f32; NODES + 2];
         for i in 0..NODES {
-            let w = pull[i] * inv_total;
-            center += self.nodes[i].pos * w;
-            rest_center += self.rest[i] * w;
+            px[i + 1] = self.nodes[i].pos.x;
+            py[i + 1] = self.nodes[i].pos.y;
+        }
+
+        for i in 0..NODES {
+            let j = (i + 1) % NODES;
+            let dx = px[j + 1] - px[i + 1];
+            let dy = py[j + 1] - py[i + 1];
+            let d2 = dx * dx + dy * dy;
+            if d2 > 1e-12 {
+                let factor = (1.0 - self.rest_edge[i] * fast_inv_sqrt(d2)) * ac.edge_inv_denom[i];
+                let fx = dx * factor;
+                let fy = dy * factor;
+                let wi = self.inv_mass[i];
+                let wj = self.inv_mass[j];
+                px[i + 1] += fx * wi;
+                py[i + 1] += fy * wi;
+                px[j + 1] -= fx * wj;
+                py[j + 1] -= fy * wj;
+            }
+        }
+
+        unsafe {
+            let vhalf = _mm256_set1_ps(0.5);
+
+            px[0] = px[NODES];
+            py[0] = py[NODES];
+            px[NODES + 1] = px[1];
+            py[NODES + 1] = py[1];
+
+            let mut gx = [0.0_f32; NODES];
+            let mut gy = [0.0_f32; NODES];
+            let mut varea2 = _mm256_setzero_ps();
+            let mut vdenom = _mm256_setzero_ps();
+            let vnhalf = _mm256_set1_ps(-0.5);
+            let mut i = 0;
+            while i < NODES {
+                let prev_x = _mm256_loadu_ps(px.as_ptr().add(i));
+                let prev_y = _mm256_loadu_ps(py.as_ptr().add(i));
+                let cur_x = _mm256_loadu_ps(px.as_ptr().add(i + 1));
+                let cur_y = _mm256_loadu_ps(py.as_ptr().add(i + 1));
+                let next_x = _mm256_loadu_ps(px.as_ptr().add(i + 2));
+                let next_y = _mm256_loadu_ps(py.as_ptr().add(i + 2));
+                varea2 = _mm256_add_ps(varea2, _mm256_fmsub_ps(cur_x, next_y, _mm256_mul_ps(cur_y, next_x)));
+                let vx = _mm256_mul_ps(_mm256_sub_ps(next_y, prev_y), vhalf);
+                let vy = _mm256_mul_ps(_mm256_sub_ps(next_x, prev_x), vnhalf);
+                _mm256_storeu_ps(gx.as_mut_ptr().add(i), vx);
+                _mm256_storeu_ps(gy.as_mut_ptr().add(i), vy);
+                let g2 = _mm256_fmadd_ps(vx, vx, _mm256_mul_ps(vy, vy));
+                vdenom = _mm256_fmadd_ps(g2, _mm256_loadu_ps(self.inv_mass.as_ptr().add(i)), vdenom);
+                i += 8;
+            }
+            let excess = hsum256(varea2) * 0.5 - self.rest_area_cached;
+            let lambda = -excess / (hsum256(vdenom) + sc.area_compliance);
+            let vlam = _mm256_set1_ps(lambda);
+
+            let mut vcx = _mm256_setzero_ps();
+            let mut vcy = _mm256_setzero_ps();
+            let mut i = 0;
+            while i < NODES {
+                let k = _mm256_mul_ps(vlam, _mm256_loadu_ps(self.inv_mass.as_ptr().add(i)));
+                let nx = _mm256_fmadd_ps(_mm256_loadu_ps(gx.as_ptr().add(i)), k, _mm256_loadu_ps(px.as_ptr().add(i + 1)));
+                let ny = _mm256_fmadd_ps(_mm256_loadu_ps(gy.as_ptr().add(i)), k, _mm256_loadu_ps(py.as_ptr().add(i + 1)));
+                _mm256_storeu_ps(px.as_mut_ptr().add(i + 1), nx);
+                _mm256_storeu_ps(py.as_mut_ptr().add(i + 1), ny);
+                let rw = _mm256_loadu_ps(ac.rest_w.as_ptr().add(i));
+                vcx = _mm256_fmadd_ps(nx, rw, vcx);
+                vcy = _mm256_fmadd_ps(ny, rw, vcy);
+                i += 8;
+            }
+            let cx = hsum256(vcx);
+            let cy = hsum256(vcy);
+            let vcx_b = _mm256_set1_ps(cx);
+            let vcy_b = _mm256_set1_ps(cy);
+
+            let mut vsin = _mm256_setzero_ps();
+            let mut vcos = _mm256_setzero_ps();
+            let mut i = 0;
+            while i < NODES {
+                let rx = _mm256_sub_ps(_mm256_loadu_ps(px.as_ptr().add(i + 1)), vcx_b);
+                let ry = _mm256_sub_ps(_mm256_loadu_ps(py.as_ptr().add(i + 1)), vcy_b);
+                let qx = _mm256_loadu_ps(ac.rest_qx.as_ptr().add(i));
+                let qy = _mm256_loadu_ps(ac.rest_qy.as_ptr().add(i));
+                let pull = _mm256_loadu_ps(ac.rest_pull.as_ptr().add(i));
+                vsin = _mm256_fmadd_ps(pull, _mm256_fmsub_ps(qx, ry, _mm256_mul_ps(qy, rx)), vsin);
+                vcos = _mm256_fmadd_ps(pull, _mm256_fmadd_ps(qx, rx, _mm256_mul_ps(qy, ry)), vcos);
+                i += 8;
+            }
+            let sin = hsum256(vsin);
+            let cos = hsum256(vcos);
+            let norm_sq = sin * sin + cos * cos;
+            let (s, c) = if norm_sq > 1e-12 {
+                let inv = fast_inv_sqrt(norm_sq);
+                (sin * inv, cos * inv)
+            } else {
+                (0.0, 1.0)
+            };
+            let vs = _mm256_set1_ps(s);
+            let vc = _mm256_set1_ps(c);
+
+            let mut i = 0;
+            while i < NODES {
+                let qx = _mm256_loadu_ps(ac.rest_qx.as_ptr().add(i));
+                let qy = _mm256_loadu_ps(ac.rest_qy.as_ptr().add(i));
+                let gx = _mm256_add_ps(vcx_b, _mm256_fmsub_ps(qx, vc, _mm256_mul_ps(qy, vs)));
+                let gy = _mm256_add_ps(vcy_b, _mm256_fmadd_ps(qx, vs, _mm256_mul_ps(qy, vc)));
+                let cur_x = _mm256_loadu_ps(px.as_ptr().add(i + 1));
+                let cur_y = _mm256_loadu_ps(py.as_ptr().add(i + 1));
+                let rate = _mm256_loadu_ps(ac.rest_rates.as_ptr().add(i));
+                _mm256_storeu_ps(px.as_mut_ptr().add(i + 1), _mm256_fmadd_ps(_mm256_sub_ps(gx, cur_x), rate, cur_x));
+                _mm256_storeu_ps(py.as_mut_ptr().add(i + 1), _mm256_fmadd_ps(_mm256_sub_ps(gy, cur_y), rate, cur_y));
+                i += 8;
+            }
+
+            for i in 0..NODES {
+                self.nodes[i].pos = Vec2::new(px[i + 1], py[i + 1]);
+            }
+            self.com = if !self.has_armor {
+                (Vec2::new(cx, cy) * self.shell_mass + self.core.pos * self.core.mass) * self.inv_mass_total
+            } else {
+                let inv = self.inv_mass_total;
+                let mut com = self.core.pos * (self.core.mass * inv);
+                for n in &self.nodes {
+                    com += n.pos * (n.mass * inv);
+                }
+                com
+            };
+            (s, c)
+        }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    fn solve_rest_pose(&mut self, ac: &ActorCache) -> (f32, f32) {
+        let mut center = Vec2::ZERO;
+        for i in 0..NODES {
+            center += self.nodes[i].pos * ac.rest_w[i];
         }
         let (mut sin, mut cos) = (0.0, 0.0);
         for i in 0..NODES {
-            let q = self.rest[i] - rest_center;
+            let q = Vec2::new(ac.rest_qx[i], ac.rest_qy[i]);
             let r = self.nodes[i].pos - center;
-            let p = pull[i];
+            let p = ac.rest_pull[i];
             sin += p * cross(q, r);
             cos += p * q.dot(r);
         }
         let norm_sq = sin * sin + cos * cos;
         let (s, c) = if norm_sq > 1e-12 {
-            let inv = 1.0 / norm_sq.sqrt();
+            let inv = fast_inv_sqrt(norm_sq);
             (sin * inv, cos * inv)
         } else {
             (0.0, 1.0)
         };
         for i in 0..NODES {
-            let goal = center + rotate_sc(self.rest[i] - rest_center, s, c);
+            let goal = center + rotate_sc(Vec2::new(ac.rest_qx[i], ac.rest_qy[i]), s, c);
             let n = &mut self.nodes[i];
-            n.pos += (goal - n.pos) * rates[i];
+            n.pos += (goal - n.pos) * ac.rest_rates[i];
         }
+        self.com = if !self.has_armor {
+            (center * self.shell_mass + self.core.pos * self.core.mass) * self.inv_mass_total
+        } else {
+            let inv = self.inv_mass_total;
+            let mut com = self.core.pos * (self.core.mass * inv);
+            for n in &self.nodes {
+                com += n.pos * (n.mass * inv);
+            }
+            com
+        };
+        (s, c)
     }
 
-    fn solve_tails(&mut self, drive: &Drive, sc: &StepConstants, ac: &ActorCache) {
+    fn solve_tails(&mut self, drive: &Drive, sc: &StepConstants, ac: &ActorCache, angle_s: f32, angle_c: f32) -> bool {
         let steer = if drive.paralysed { 0.0 } else { drive.steer };
         let vigor = ac.tail_vigor;
         let compliance = sc.tail_bend_compliance * if drive.paralysed { 40.0 } else { 1.0 };
-        let (angle_s, angle_c) = self.angle.sin_cos();
         const WP: f32 = 1.0 / TAIL_POINT_MASS;
 
+        let inv_inertia = approx_rcp(self.inertia);
+        let com = self.com;
+        let curl_r = (HALF_LENGTH * 1.25 * self.stretch.max(1.0) + TAIL_RADIUS) * self.scale + MEMBRANE_SKIN + self.max_padding() + 0.15;
+        let curl_r2 = curl_r * curl_r;
+        let mut may_curl_body = false;
         let mut total_turn = 0.0;
+
         for k in 0..self.tails.len() {
             let phase = self.tails[k].phase;
             let segment = ac.tail_seg_base[k] * self.scale;
@@ -1264,64 +1552,105 @@ impl SoftBody {
             }
             let target0 = rotate_sc(outward, bend_s[0], bend_c[0]);
 
-            let inv_inertia = fast_rcp(self.inertia);
             let (wa, wb) = (self.inv_mass[a], self.inv_mass[b]);
-            let inv_root_denom = fast_rcp(wa * omt * omt + wb * t * t + WP);
+            let inv_root_denom = approx_rcp(wa * omt * omt + wb * t * t + WP);
+            let mut pa = self.nodes[a].pos;
+            let mut pb = self.nodes[b].pos;
+            let mut px = [0.0_f32; TAIL_POINTS];
+            let mut py = [0.0_f32; TAIL_POINTS];
+            for i in 0..TAIL_POINTS {
+                px[i] = self.tails[k].points[i].pos.x;
+                py[i] = self.tails[k].points[i].pos.y;
+            }
 
             for _ in 0..TAIL_ITERATIONS {
-                let first = self.tails[k].points[1].pos - self.tails[k].points[0].pos;
+                let first = Vec2::new(px[1] - px[0], py[1] - py[0]);
                 let error = fast_clamped_atan2(cross(target0, first), target0.dot(first));
-                let inv_f2 = fast_rcp(first.len_sq().max(1e-6));
+                let inv_f2 = approx_rcp(first.len_sq().max(1e-6));
                 let grip = first.perp() * inv_f2;
-                let lambda = -error * fast_rcp(2.0 * WP * grip.len_sq() + inv_inertia + compliance);
+                let lambda = -error * approx_rcp(2.0 * WP * inv_f2 + inv_inertia + compliance);
                 let lwp = lambda * WP;
-                self.tails[k].points[1].pos += grip * lwp;
-                self.tails[k].points[0].pos += grip * -lwp;
+                px[1] += grip.x * lwp;
+                py[1] += grip.y * lwp;
+                px[0] -= grip.x * lwp;
+                py[0] -= grip.y * lwp;
                 total_turn -= lambda * inv_inertia;
 
-                let points = &mut self.tails[k].points;
                 for i in 1..TAIL_POINTS - 1 {
-                    let u = points[i].pos - points[i - 1].pos;
-                    let v = points[i + 1].pos - points[i].pos;
-                    let u_rot = rotate_sc(u, bend_s[i], bend_c[i]);
-                    let error = fast_clamped_atan2(cross(u_rot, v), u_rot.dot(v));
-                    let inv_u2 = fast_rcp(u.len_sq().max(1e-6));
-                    let inv_v2 = fast_rcp(v.len_sq().max(1e-6));
-                    let gu = u.perp() * inv_u2;
-                    let gv = v.perp() * inv_v2;
-                    let gm = -(gu + gv);
-                    let g_sum = 2.0 * (inv_u2 + inv_v2 + gu.dot(gv));
-                    let lambda = -error * fast_rcp(WP * g_sum + compliance);
-                    let lwp = lambda * WP;
-                    points[i - 1].pos += gu * lwp;
-                    points[i + 1].pos += gv * lwp;
-                    points[i].pos += gm * lwp;
+                    let ux = px[i] - px[i - 1];
+                    let uy = py[i] - py[i - 1];
+                    let vx = px[i + 1] - px[i];
+                    let vy = py[i + 1] - py[i];
+                    let urx = ux * bend_c[i] - uy * bend_s[i];
+                    let ury = ux * bend_s[i] + uy * bend_c[i];
+                    let error = fast_clamped_atan2(urx * vy - ury * vx, urx * vx + ury * vy);
+                    let inv_u2 = approx_rcp((ux * ux + uy * uy).max(1e-6));
+                    let inv_v2 = approx_rcp((vx * vx + vy * vy).max(1e-6));
+                    let g_sum = 2.0 * (inv_u2 + inv_v2 + (ux * vx + uy * vy) * inv_u2 * inv_v2);
+                    let lwp = -error * approx_rcp(WP * g_sum + compliance) * WP;
+                    let lu = inv_u2 * lwp;
+                    let lv = inv_v2 * lwp;
+                    let dux = -uy * lu;
+                    let duy = ux * lu;
+                    let dvx = -vy * lv;
+                    let dvy = vx * lv;
+                    px[i - 1] += dux;
+                    py[i - 1] += duy;
+                    px[i + 1] += dvx;
+                    py[i + 1] += dvy;
+                    px[i] -= dux + dvx;
+                    py[i] -= duy + dvy;
                 }
 
-                let root = self.nodes[a].pos * omt + self.nodes[b].pos * t;
-                let pull = (root - self.tails[k].points[0].pos) * inv_root_denom;
-                self.tails[k].points[0].pos += pull * WP;
-                self.nodes[a].pos += pull * (-wa * omt);
-                self.nodes[b].pos += pull * (-wb * t);
+                let root_x = pa.x * omt + pb.x * t;
+                let root_y = pa.y * omt + pb.y * t;
+                let pull_x = (root_x - px[0]) * inv_root_denom;
+                let pull_y = (root_y - py[0]) * inv_root_denom;
+                px[0] += pull_x * WP;
+                py[0] += pull_y * WP;
+                pa.x -= pull_x * (wa * omt);
+                pa.y -= pull_y * (wa * omt);
+                pb.x -= pull_x * (wb * t);
+                pb.y -= pull_y * (wb * t);
 
-                let points = &mut self.tails[k].points;
                 for i in 0..TAIL_POINTS - 1 {
-                    let d = points[i + 1].pos - points[i].pos;
-                    let d2 = d.len_sq();
+                    let dx = px[i + 1] - px[i];
+                    let dy = py[i + 1] - py[i];
+                    let d2 = dx * dx + dy * dy;
                     let factor = if d2 > 1e-12 { 0.5 * (1.0 - segment * fast_inv_sqrt(d2)) } else { 0.5 * (1.0 - segment * 1e6) };
-                    let corr = d * factor;
-                    points[i].pos += corr;
-                    points[i + 1].pos += -corr;
+                    let cx = dx * factor;
+                    let cy = dy * factor;
+                    px[i] += cx;
+                    py[i] += cy;
+                    px[i + 1] -= cx;
+                    py[i + 1] -= cy;
+                }
+            }
+
+            self.nodes[a].pos = pa;
+            self.nodes[b].pos = pb;
+            for i in 0..TAIL_POINTS {
+                let pt = Vec2::new(px[i], py[i]);
+                self.tails[k].points[i].pos = pt;
+                if !may_curl_body && i >= 3 && (pt - com).len_sq() < curl_r2 {
+                    may_curl_body = true;
                 }
             }
         }
         if total_turn != 0.0 {
+            let inv = self.inv_mass_total;
+            let mut com = self.core.pos * (self.core.mass * inv);
+            for n in &self.nodes {
+                com += n.pos * (n.mass * inv);
+            }
+            self.com = com;
             self.turn(total_turn);
         }
+        may_curl_body
     }
 
     fn solve_wall(&mut self, radius: f32) -> bool {
-        let safe = radius - self.reach().max(self.tail_reach());
+        let safe = radius - self.reach().max(self.tail_reach()) - 0.15;
         if safe > 0.0 && self.com.len_sq() < safe * safe {
             return false;
         }
@@ -1339,22 +1668,46 @@ impl SoftBody {
 
     fn update_velocities(&mut self, sc: &StepConstants) {
         let inv = sc.inv_h;
+        let inv_m = self.inv_mass_total;
+        self.core.vel = (self.core.pos - self.core.prev) * inv;
+        let core_w = self.core.mass * inv_m;
+        let mut com = self.core.pos * core_w;
+        let mut vel = self.core.vel * core_w;
         for n in &mut self.nodes {
             n.vel = (n.pos - n.prev) * inv;
+            let w = n.mass * inv_m;
+            com += n.pos * w;
+            vel += n.vel * w;
         }
-        self.core.vel = (self.core.pos - self.core.prev) * inv;
         for t in &mut self.tails {
             for n in &mut t.points {
                 n.vel = (n.pos - n.prev) * inv;
             }
         }
-        self.measure();
+        let core_arm = self.core.pos - com;
+        let mut inertia = self.core.mass * core_arm.len_sq();
+        let mut momentum = self.core.mass * cross(core_arm, self.core.vel - vel);
+        let (mut sin, mut cos) = (0.0, 0.0);
+        for (n, q) in self.nodes.iter().zip(self.rest) {
+            let r = n.pos - com;
+            let m = n.mass;
+            inertia += m * r.len_sq();
+            momentum += m * cross(r, n.vel - vel);
+            sin += m * cross(q, r);
+            cos += m * q.dot(r);
+        }
+        self.com = com;
+        self.vel = vel;
+        self.inertia = inertia;
+        let spin = momentum / inertia;
+        self.spin = spin;
+        self.angle = fast_atan2(sin, cos);
+
         let settle = sc.cyto_settle;
-        let (com, vel, spin) = (self.com, self.vel, self.spin);
         for n in &mut self.nodes {
             n.vel += (vel + (n.pos - com).perp() * spin - n.vel) * settle;
         }
-        self.core.vel += (vel + (self.core.pos - com).perp() * spin - self.core.vel) * settle;
+        self.core.vel += (vel + core_arm.perp() * spin - self.core.vel) * settle;
     }
 }
 
@@ -1398,13 +1751,6 @@ fn expel(p: &mut Vec2, center: Vec2, limit: f32) {
 
 fn angle_between(a: f32, b: f32) -> f32 {
     crate::world::wrap_angle(a - b).abs()
-}
-
-#[inline]
-fn link(a: Vec2, b: Vec2, wa: f32, wb: f32, rest: f32, compliance: f32) -> Vec2 {
-    let d = b - a;
-    let len = d.len().max(1e-6);
-    d * ((len - rest) / (len * (wa + wb + compliance)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1512,6 +1858,15 @@ struct ActorCache {
     paddling: f32,
     wish_dir: Vec2,
     pace: f32,
+    edge_inv_denom: [f32; NODES],
+    edge_rough: [f32; NODES],
+    rest_pull: [f32; NODES],
+    rest_w: [f32; NODES],
+    rest_rates: [f32; NODES],
+    rest_qx: [f32; NODES],
+    rest_qy: [f32; NODES],
+    tail_count: usize,
+    tail_fluid_offset: usize,
     tail_phase_step: f32,
     tail_vigor: f32,
     tail_drag: [(f32, f32); MAX_CACHED_TAILS],
@@ -1521,90 +1876,212 @@ struct ActorCache {
     rod_count: usize,
     rod_mount: [(usize, usize, f32); MAX_CACHED_RODS],
     rod_dir_local: [Vec2; MAX_CACHED_RODS],
+    edge_cell: [(usize, [f32; 4]); NODES],
+    edge_flow: [Vec2; NODES],
+    edge_push: [Vec2; NODES],
+    fluid_sampled: bool,
     wake_push: Vec2,
     wake_offset: Vec2,
 }
 
+impl Default for ActorCache {
+    fn default() -> Self {
+        Self {
+            scale_moving: false,
+            effort: 0.0,
+            roams: false,
+            throttle: 0.0,
+            paddling: 0.0,
+            wish_dir: Vec2::ZERO,
+            pace: 0.0,
+            edge_inv_denom: [0.0; NODES],
+            edge_rough: [1.0; NODES],
+            rest_pull: [0.0; NODES],
+            rest_w: [0.0; NODES],
+            rest_rates: [0.0; NODES],
+            rest_qx: [0.0; NODES],
+            rest_qy: [0.0; NODES],
+            tail_count: 0,
+            tail_fluid_offset: 0,
+            tail_phase_step: 0.0,
+            tail_vigor: 0.0,
+            tail_drag: [(0.0, 0.0); MAX_CACHED_TAILS],
+            tail_seg_base: [0.0; MAX_CACHED_TAILS],
+            tail_mount: [(0, 0, 0.0); MAX_CACHED_TAILS],
+            tail_dir_local: [Vec2::ZERO; MAX_CACHED_TAILS],
+            rod_count: 0,
+            rod_mount: [(0, 0, 0.0); MAX_CACHED_RODS],
+            rod_dir_local: [Vec2::ZERO; MAX_CACHED_RODS],
+            edge_cell: [(0, [0.0; 4]); NODES],
+            edge_flow: [Vec2::ZERO; NODES],
+            edge_push: [Vec2::ZERO; NODES],
+            fluid_sampled: false,
+            wake_push: Vec2::ZERO,
+            wake_offset: Vec2::ZERO,
+        }
+    }
+}
+
 impl ActorCache {
-    fn new(body: &mut SoftBody, drive: &Drive, h: f32) -> Self {
+    fn init(&mut self, body: &mut SoftBody, drive: &Drive, h: f32, sc: &StepConstants, tail_fluid_offset: usize) {
         if body.rest_dirty || body.stretch != body.cached_stretch || body.wounds != body.cached_wounds {
             body.rebuild_rest();
         }
-        let scale_moving = (body.target_scale - body.scale).abs() > 1e-6;
-        let effort = if drive.paralysed { 0.0 } else { 1.0 };
-        let roams = drive.roams();
-        let beat = if roams { drive.wish.len() } else { drive.throttle.max(0.0) };
-        let paddling = drive.vigor * if body.tails.is_empty() { TAILLESS_THRUST } else { CILIA_THRUST };
-        let throttle = if roams { 0.0 } else { drive.throttle * effort };
-        let wish_dir = if roams { drive.wish.normalized() } else { Vec2::ZERO };
-        let pace = if roams { body.pace(drive) } else { 0.0 };
-        let grasp = if roams {
+        self.scale_moving = (body.target_scale - body.scale).abs() > 1e-6;
+        self.effort = if drive.paralysed { 0.0 } else { 1.0 };
+        self.roams = drive.roams();
+        let beat = if self.roams { drive.wish.len() } else { drive.throttle.max(0.0) };
+        self.paddling = drive.vigor * if body.tails.is_empty() { TAILLESS_THRUST } else { CILIA_THRUST };
+        self.throttle = if self.roams { 0.0 } else { drive.throttle * self.effort };
+        self.wish_dir = if self.roams { drive.wish.normalized() } else { Vec2::ZERO };
+        self.pace = if self.roams { body.pace(drive) } else { 0.0 };
+        let grasp = if self.roams {
             TAIL_SCULL_DRAG
         } else {
             TAIL_AXIAL_DRAG + (TAIL_NORMAL_DRAG - TAIL_AXIAL_DRAG) * drive.throttle.max(0.0)
         };
         let tail_count = body.tails.len().min(MAX_CACHED_TAILS);
+        self.tail_count = tail_count;
+        self.tail_fluid_offset = tail_fluid_offset;
         let tempo = 1.0 + BUNDLE_TEMPO * body.tails.len().saturating_sub(1) as f32;
-        let tail_phase_step = TAU * h * effort * (TAIL_IDLE_HZ + (TAIL_BEAT_HZ * tempo * drive.vigor - TAIL_IDLE_HZ) * beat);
-        let tail_vigor = if drive.paralysed { 0.0 } else { TAIL_IDLE_VIGOR + (1.0 - TAIL_IDLE_VIGOR) * beat };
+        self.tail_phase_step = TAU * h * self.effort * (TAIL_IDLE_HZ + (TAIL_BEAT_HZ * tempo * drive.vigor - TAIL_IDLE_HZ) * beat);
+        self.tail_vigor = if drive.paralysed { 0.0 } else { TAIL_IDLE_VIGOR + (1.0 - TAIL_IDLE_VIGOR) * beat };
 
-        let mut tail_drag = [(0.0, 0.0); MAX_CACHED_TAILS];
-        let mut tail_seg_base = [0.0; MAX_CACHED_TAILS];
-        let mut tail_mount = [(0, 0, 0.0); MAX_CACHED_TAILS];
-        let mut tail_dir_local = [Vec2::ZERO; MAX_CACHED_TAILS];
+        for i in 0..NODES {
+            let j = (i + 1) % NODES;
+            self.edge_inv_denom[i] = 1.0 / (body.inv_mass[i] + body.inv_mass[j] + sc.edge_compliance);
+            self.edge_rough[i] = if body.armored[i] && body.armored[j] { ARMOR_ROUGHNESS } else { 1.0 };
+        }
+
         let inv_stretch = 1.0 / body.stretch;
         let drag_base = drive.vigor * drive.viscosity * TAIL_SEGMENT * h / TAIL_POINT_MASS;
 
         for (k, tail) in body.tails.iter().enumerate().take(tail_count) {
             let grip = tail.power() * drag_base;
-            tail_drag[k] = (1.0 - (-TAIL_AXIAL_DRAG * grip).exp(), 1.0 - (-grasp * grip).exp());
-            tail_seg_base[k] = TAIL_SEGMENT * (1.0 + (tail.level as f32 - 1.0) * 0.07);
-            tail_mount[k] = mount_nodes(tail.mount);
+            self.tail_drag[k] = (1.0 - (-TAIL_AXIAL_DRAG * grip).exp(), 1.0 - (-grasp * grip).exp());
+            self.tail_seg_base[k] = TAIL_SEGMENT * (1.0 + (tail.level as f32 - 1.0) * 0.07);
+            self.tail_mount[k] = mount_nodes(tail.mount);
             let out = rest_normal(tail.mount);
             let astern = crate::world::wrap_angle(PI - out.angle());
             let swept = rotate(out, astern.clamp(-TAIL_SWEEP, TAIL_SWEEP));
-            tail_dir_local[k] = Vec2::new(swept.x * inv_stretch, swept.y * body.stretch).normalized();
+            self.tail_dir_local[k] = Vec2::new(swept.x * inv_stretch, swept.y * body.stretch).normalized();
         }
 
-        let mut rod_mount = [(0, 0, 0.0); MAX_CACHED_RODS];
-        let mut rod_dir_local = [Vec2::ZERO; MAX_CACHED_RODS];
         let rod_count = body.rods.len().min(MAX_CACHED_RODS);
+        self.rod_count = rod_count;
         for (k, rod) in body.rods.iter().enumerate().take(rod_count) {
-            rod_mount[k] = mount_nodes(rod.mount);
-            rod_dir_local[k] = Vec2::new(rod.normal.x * inv_stretch, rod.normal.y * body.stretch).normalized();
+            self.rod_mount[k] = mount_nodes(rod.mount);
+            self.rod_dir_local[k] = Vec2::new(rod.normal.x * inv_stretch, rod.normal.y * body.stretch).normalized();
         }
 
-        Self {
-            scale_moving,
-            effort,
-            roams,
-            throttle,
-            paddling,
-            wish_dir,
-            pace,
-            tail_phase_step,
-            tail_vigor,
-            tail_drag,
-            tail_seg_base,
-            tail_mount,
-            tail_dir_local,
-            rod_count,
-            rod_mount,
-            rod_dir_local,
-            wake_push: Vec2::ZERO,
-            wake_offset: Vec2::ZERO,
+        self.fluid_sampled = false;
+        self.wake_push = Vec2::ZERO;
+        self.wake_offset = Vec2::ZERO;
+        self.refresh_rest(body, sc);
+    }
+
+    fn refresh_rest(&mut self, body: &SoftBody, sc: &StepConstants) {
+        let mut total = 0.0;
+        for i in 0..NODES {
+            let r = if body.armored[i] { sc.plated_pull } else { sc.soft_pull };
+            self.rest_rates[i] = r;
+            let p = body.nodes[i].mass * r;
+            self.rest_pull[i] = p;
+            total += p;
+        }
+        let inv_total = 1.0 / total;
+        let mut rest_center = Vec2::ZERO;
+        for i in 0..NODES {
+            let w = self.rest_pull[i] * inv_total;
+            self.rest_w[i] = w;
+            rest_center += body.rest[i] * w;
+        }
+        for i in 0..NODES {
+            let q = body.rest[i] - rest_center;
+            self.rest_qx[i] = q.x;
+            self.rest_qy[i] = q.y;
         }
     }
 
-    fn flush_fluid(&self, com: Vec2, fluid: &mut FluidGrid) {
-        if !fluid.calm_water && self.wake_push != Vec2::ZERO {
+    fn flush_cached_pushes(
+        &mut self,
+        fluid: &mut FluidGrid,
+        tail_cell: &[[(usize, [f32; 4]); TAIL_POINTS]],
+        tail_push: &mut [[Vec2; TAIL_POINTS]],
+    ) {
+        if !self.fluid_sampled || fluid.calm_water {
+            return;
+        }
+        for i in 0..NODES {
+            let (ci, cw) = self.edge_cell[i];
+            fluid.push_at(ci, cw, self.edge_push[i]);
+            self.edge_push[i] = Vec2::ZERO;
+        }
+        let base = self.tail_fluid_offset;
+        for k in 0..self.tail_count {
+            for i in 1..TAIL_POINTS {
+                let (ci, cw) = tail_cell[base + k][i];
+                fluid.push_at(ci, cw, tail_push[base + k][i]);
+                tail_push[base + k][i] = Vec2::ZERO;
+            }
+        }
+    }
+
+    fn sample_fluid(
+        &mut self,
+        body: &SoftBody,
+        fluid: &FluidGrid,
+        tail_cell: &mut [[(usize, [f32; 4]); TAIL_POINTS]],
+        tail_flow: &mut [[Vec2; TAIL_POINTS]],
+        tail_push: &mut [[Vec2; TAIL_POINTS]],
+    ) {
+        if fluid.calm_water {
+            return;
+        }
+        for i in 0..NODES {
+            let j = (i + 1) % NODES;
+            let mid = (body.nodes[i].pos + body.nodes[j].pos) * 0.5;
+            let (ci, cw) = fluid.locate_weights(mid);
+            self.edge_cell[i] = (ci, cw);
+            self.edge_flow[i] = fluid.sample_at(ci, cw);
+            self.edge_push[i] = Vec2::ZERO;
+        }
+        let base = self.tail_fluid_offset;
+        for k in 0..self.tail_count {
+            let pts = &body.tails[k].points;
+            for i in 1..TAIL_POINTS {
+                let (ci, cw) = fluid.locate_weights(pts[i].pos);
+                tail_cell[base + k][i] = (ci, cw);
+                tail_flow[base + k][i] = fluid.sample_at(ci, cw);
+                tail_push[base + k][i] = Vec2::ZERO;
+            }
+        }
+        self.fluid_sampled = true;
+    }
+
+    fn flush_fluid(
+        &mut self,
+        com: Vec2,
+        fluid: &mut FluidGrid,
+        tail_cell: &[[(usize, [f32; 4]); TAIL_POINTS]],
+        tail_push: &mut [[Vec2; TAIL_POINTS]],
+    ) {
+        if fluid.calm_water {
+            return;
+        }
+        self.flush_cached_pushes(fluid, tail_cell, tail_push);
+        if self.wake_push != Vec2::ZERO {
             fluid.push(com + self.wake_offset, self.wake_push);
+            self.wake_push = Vec2::ZERO;
         }
     }
 }
 
 struct StepScratch {
     caches: Vec<ActorCache>,
+    tail_cell: Vec<[(usize, [f32; 4]); TAIL_POINTS]>,
+    tail_flow: Vec<[Vec2; TAIL_POINTS]>,
+    tail_push: Vec<[Vec2; TAIL_POINTS]>,
     rebounds: Vec<Rebound>,
     reaches: Vec<f32>,
     tail_reaches: Vec<f32>,
@@ -1620,6 +2097,9 @@ impl StepScratch {
     fn new() -> Self {
         Self {
             caches: Vec::new(),
+            tail_cell: Vec::new(),
+            tail_flow: Vec::new(),
+            tail_push: Vec::new(),
             rebounds: Vec::new(),
             reaches: Vec::new(),
             tail_reaches: Vec::new(),
@@ -1667,6 +2147,9 @@ pub struct Actor<'a> {
 }
 
 pub fn step_actors(actors: &mut [Actor], fluid: &mut FluidGrid, arena_radius: f32, dt: f32) -> Vec<Strike> {
+    if !actors.is_empty() && arena_radius < 44.0 {
+        fluid.constrain_radius(arena_radius + 6.0);
+    }
     let steps = (dt / SUBSTEP).round().max(1.0) as usize;
     let h = dt / steps as f32;
     let sc = StepConstants::new(h);
@@ -1675,9 +2158,18 @@ pub fn step_actors(actors: &mut [Actor], fluid: &mut FluidGrid, arena_radius: f3
 
     STEP_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        scratch.caches.clear();
-        for a in actors.iter_mut() {
-            scratch.caches.push(ActorCache::new(a.body, &a.drive, h));
+        if scratch.caches.len() < n {
+            scratch.caches.resize_with(n, ActorCache::default);
+        }
+        let mut total_tails = 0usize;
+        for (idx, a) in actors.iter_mut().enumerate() {
+            scratch.caches[idx].init(a.body, &a.drive, h, &sc, total_tails);
+            total_tails += scratch.caches[idx].tail_count;
+        }
+        if scratch.tail_cell.len() < total_tails {
+            scratch.tail_cell.resize(total_tails, [(0, [0.0; 4]); TAIL_POINTS]);
+            scratch.tail_flow.resize(total_tails, [Vec2::ZERO; TAIL_POINTS]);
+            scratch.tail_push.resize(total_tails, [Vec2::ZERO; TAIL_POINTS]);
         }
         let empty_aabb = Aabb { min_x: 0.0, max_x: 0.0, min_y: 0.0, max_y: 0.0 };
         let empty_span = RodSpan { root: Vec2::ZERO, tip: Vec2::ZERO, rod: Rod { slot: 0, mount: 0.0, normal: Vec2::ZERO, length: 0.0, radius: 0.0, sharp: false, pierces_at: 0.0 } };
@@ -1691,6 +2183,9 @@ pub fn step_actors(actors: &mut [Actor], fluid: &mut FluidGrid, arena_radius: f3
 
         let StepScratch {
             caches,
+            tail_cell,
+            tail_flow,
+            tail_push,
             rebounds,
             reaches,
             tail_reaches,
@@ -1702,22 +2197,35 @@ pub fn step_actors(actors: &mut [Actor], fluid: &mut FluidGrid, arena_radius: f3
             has_near,
         } = &mut *scratch;
 
-        for _ in 0..steps {
+        for (idx, a) in actors.iter().enumerate() {
+            reaches[idx] = a.body.reach();
+            tail_reaches[idx] = a.body.tail_reach();
+        }
+
+        for step_i in 0..steps {
+            let resample_fluid = !fluid.calm_water && (step_i & 3) == 0;
             for (idx, a) in actors.iter_mut().enumerate() {
                 let ac = &mut caches[idx];
-                a.body.apply_forces(&a.drive, fluid, h, &sc, ac);
+                if resample_fluid {
+                    if step_i > 0 {
+                        ac.flush_cached_pushes(fluid, tail_cell, tail_push);
+                    }
+                    ac.sample_fluid(a.body, fluid, tail_cell, tail_flow, tail_push);
+                }
+                a.body.apply_forces(&a.drive, fluid, h, &sc, ac, tail_flow, tail_push);
                 a.body.integrate(h);
-                a.body.solve_shape(&a.drive, &sc, ac);
-                let had_tails = !a.body.tails.is_empty();
-                if had_tails {
-                    curl(a.body, h);
+                let may_curl_body = a.body.solve_shape(&a.drive, &sc, ac);
+                if may_curl_body || a.body.tails.len() > 1 {
+                    curl(a.body, h, may_curl_body);
                 }
                 let hit_wall = a.body.solve_wall(arena_radius);
-                if had_tails || hit_wall {
+                if hit_wall {
                     a.body.measure();
                 }
-                reaches[idx] = a.body.reach();
-                tail_reaches[idx] = a.body.tail_reach();
+                if ac.scale_moving {
+                    reaches[idx] = a.body.reach();
+                    tail_reaches[idx] = a.body.tail_reach();
+                }
             }
             rebounds.clear();
             if n > 1 {
@@ -1744,6 +2252,9 @@ pub fn step_actors(actors: &mut [Actor], fluid: &mut FluidGrid, arena_radius: f3
                     for idx in 0..n {
                         if !has_near[idx] {
                             continue;
+                        }
+                        if !actors[idx].body.tails.is_empty() {
+                            actors[idx].body.measure();
                         }
                         let body = &actors[idx].body;
                         body_aabbs[idx] = Aabb::of_nodes(&body.nodes);
@@ -1845,16 +2356,16 @@ pub fn step_actors(actors: &mut [Actor], fluid: &mut FluidGrid, arena_radius: f3
                 actors[r.a].body.apply_impulse(r.at, impulse);
                 actors[r.b].body.apply_impulse(r.at, -impulse);
             }
-            if caches.iter().any(|c| c.scale_moving) {
-                for (c, a) in caches.iter_mut().zip(actors.iter()) {
+            if caches[..n].iter().any(|c| c.scale_moving) {
+                for (c, a) in caches[..n].iter_mut().zip(actors.iter()) {
                     if c.scale_moving {
                         c.scale_moving = (a.body.target_scale - a.body.scale).abs() > 1e-6;
                     }
                 }
             }
         }
-        for (c, a) in caches.iter().zip(actors.iter()) {
-            c.flush_fluid(a.body.com, fluid);
+        for (c, a) in caches[..n].iter_mut().zip(actors.iter()) {
+            c.flush_fluid(a.body.com, fluid, tail_cell, tail_push);
         }
     });
     strikes
@@ -2111,15 +2622,17 @@ fn drape(a: &mut SoftBody, b: &mut SoftBody, b_aabb: &mut Aabb, h: f32) {
     a.trampled = under;
 }
 
-fn curl(body: &mut SoftBody, h: f32) {
+fn curl(body: &mut SoftBody, h: f32, check_body: bool) {
     let mut tails = core::mem::take(&mut body.tails);
-    let mut aabb = Aabb::of_nodes(&body.nodes);
-    let tail_pad = TAIL_RADIUS * body.scale;
-    let max_pad = MEMBRANE_SKIN + tail_pad + body.max_padding();
-    for t in &mut tails {
-        if Aabb::of_points(&t.points[3..]).overlaps_padded(&aabb, max_pad) {
-            for n in &mut t.points[3..] {
-                touch(n, tail_pad, body, &mut aabb, |_, _, _| STRAND_RELEASE, h);
+    if check_body {
+        let mut aabb = Aabb::of_nodes(&body.nodes);
+        let tail_pad = TAIL_RADIUS * body.scale;
+        let max_pad = MEMBRANE_SKIN + tail_pad + body.max_padding();
+        for t in &mut tails {
+            if Aabb::of_points(&t.points[3..]).overlaps_padded(&aabb, max_pad) {
+                for n in &mut t.points[3..] {
+                    touch(n, tail_pad, body, &mut aabb, |_, _, _| STRAND_RELEASE, h);
+                }
             }
         }
     }

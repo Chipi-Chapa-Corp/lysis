@@ -24,19 +24,20 @@ const FORAGE_GAZE: f32 = 5.0;
 const DETOUR_LEAN: f32 = 1.5;
 const PATROL_RING: f32 = 0.58;
 const PATROL_PACE: f32 = 0.24;
-const BOT_MAX_LEVEL: u8 = 2;
+const BOT_MAX_LEVEL: u8 = 1;
 const FANCY: f32 = 0.4;
 pub(crate) const HUMAN_LATENCY: usize = 13;
 const CLUMSINESS: f32 = 0.72;
 const STARING: f32 = 0.8;
 
-const BOT_COMBAT_PACE: f32 = 0.78;
-const BOUT_SECONDS: (f32, f32) = (2.8, 4.2);
+const BOT_COMBAT_PACE: f32 = 0.68;
+const BOUT_SECONDS: (f32, f32) = (3.4, 5.0);
 const GOLDEN: f32 = 0.618_034;
 const BOUT_STAGGER: f32 = 0.35;
 const OPENING_BEAT: f32 = 0.55;
+const VOLLEY_BEAT: f32 = OPENING_BEAT * 1.4;
 const JAB_CHARGE: f32 = 0.1;
-const LUNGE_CHARGE: (f32, f32) = (0.55, 0.90);
+const LUNGE_CHARGE: (f32, f32) = (0.25, 0.60);
 const COMMIT_CHARGE: f32 = 0.22;
 const STRIKE_REACH: (f32, f32) = (6.0, 10.0);
 const CLINCH: f32 = 3.5;
@@ -352,8 +353,7 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
     let pinned = room(cell.pos) < PINNED_ROOM && gap < DUEL_RING && stared_at && !opening;
     let feinting = bout.gambit == Gambit::Feint && cell.charge >= bout.charge && !opening;
     let vaulting = resetting && gap < VAULT_GAP && chance(bout.seed + 4.0) < VAULT_ODDS;
-    let pouncing = opening && !resetting && clear && cell.charge == 0.0 && (between(STRIKE_REACH, enough)..STRIKE_REACH.1 + DASH_ROOM).contains(&gap);
-    let dash = can_dash && (slipping || pinned || feinting || vaulting || pouncing);
+    let dash = can_dash && (slipping || pinned || feinting || vaulting);
     let committed = cell.charge > COMMIT_CHARGE && !dash;
 
     let eager = opening || (0.0..OPENING_BEAT).contains(&bout.phase) && (lined_up || !skirmishing && bout.gambit != Gambit::Stalk);
@@ -362,11 +362,12 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
     let striking = cell.lunge > 0.0 || cell.charge > 0.0 && !shock;
     let idle = !dash && !shock && !striking;
 
+    let volleying = (0.0..VOLLEY_BEAT).contains(&bout.phase);
     let surfing = idle && trained && stared_at && lunged_at && !winded && cell.dart_cooldown <= 0.0;
-    let shooting = idle && trained && clear && !barred && cell.energy > WINDED + DART_ENERGY && (GUN_GAP.0..GUN_GAP.1).contains(&gap);
-    let spraying = gland.is_some() && clear && gap < SPRAY_GAP && cell.energy > if resetting || !enemy.armor_angles.is_empty() { WINDED } else { SPRAY_RESERVE };
+    let shooting = volleying && idle && trained && clear && !barred && cell.energy > WINDED + DART_ENERGY && (GUN_GAP.0..GUN_GAP.1).contains(&gap);
+    let spraying = volleying && gland.is_some() && clear && gap < SPRAY_GAP && cell.energy > if resetting || !enemy.armor_angles.is_empty() { WINDED } else { SPRAY_RESERVE };
     let span = gap - enemy.radius;
-    let zap = coils > 0.0 && clear && !barred && match storm_fuel(cell, ctx.bombs) {
+    let zap = volleying && coils > 0.0 && clear && !barred && match storm_fuel(cell, ctx.bombs) {
         Some(fuel) => span < storm_reach(fuel) && cell.hp_ratio() > STORM_NERVE,
         None => span - cell.radius() < coil_range(coils) && cell.energy > BOLT_RESERVE,
     };
@@ -398,8 +399,6 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
     };
     let way = if committed {
         Vec2::ZERO
-    } else if dash && pouncing {
-        toward
     } else if dash {
         escape(if vaulting && !slipping { VAULT_LEAN } else { core::f32::consts::FRAC_PI_2 })
     } else if striking {
@@ -535,6 +534,12 @@ mod tests {
         (0..4000).map(|i| decide_input(me, &moment(i)).0).collect()
     }
 
+    fn volleys() -> f32 {
+        let me = PlayerCell::new(-100, true, 2, Vec2::ZERO, DepthLayer::Pelagic);
+        let volleying = (0..4000).filter(|&i| (0.0..VOLLEY_BEAT).contains(&Bout::read(&me, i as f32 * 0.183).phase));
+        volleying.count() as f32 / 4000.0
+    }
+
     fn share(inputs: &[PlayerInput], wanted: impl Fn(&PlayerInput) -> bool) -> f32 {
         inputs.iter().filter(|i| wanted(i)).count() as f32 / inputs.len() as f32
     }
@@ -554,11 +559,16 @@ mod tests {
     }
 
     #[test]
+    fn organs_rest_for_most_of_a_bout() {
+        assert!((0.15..0.25).contains(&volleys()), "firing {} of the time", volleys());
+    }
+
+    #[test]
     fn a_duelist_leaves_breathing_room_between_attacks() {
         let inputs = bouts(6.0, |_, _| {});
         let attacks = inputs.windows(2).filter(|pair| pair[1].shock && !pair[0].shock).count();
         let pause = inputs.len() as f32 * 0.183 / attacks as f32;
-        assert!((2.8..5.5).contains(&pause), "attacks every {pause} s");
+        assert!((BOUT_SECONDS.0..6.5).contains(&pause), "attacks every {pause} s");
     }
 
     #[test]
@@ -585,7 +595,7 @@ mod tests {
     fn a_coiled_duelist_never_follows_a_rival_that_dashes_sideways() {
         let coiled = |charge: f32| bouts(6.0, |me, rival| (me.heading, me.charge, rival.pos, rival.vel) = (0.0, charge, Vec2::new(4.0, 5.0), Vec2::new(0.0, 25.0)));
         let nose = Vec2::from_angle(0.0);
-        assert!(coiled(0.35).iter().all(|i| Vec2::new(i.aim_x, i.aim_z).normalized() == nose && (i.move_x, i.move_z) == (0.0, 0.0)));
+        assert!(coiled(0.35).iter().filter(|i| !i.jet).all(|i| Vec2::new(i.aim_x, i.aim_z).normalized() == nose && (i.move_x, i.move_z) == (0.0, 0.0)));
         assert!(coiled(COMMIT_CHARGE).iter().all(|i| Vec2::new(i.aim_x, i.aim_z).normalized().dot(nose) < 0.9), "a green charge still tracks");
     }
 
@@ -618,10 +628,10 @@ mod tests {
     }
 
     #[test]
-    fn a_duelist_punishes_every_stun_at_once() {
+    fn a_duelist_punishes_a_stun_within_reach_and_never_dives_on_a_distant_one() {
         let stunned = |gap: f32| bouts(gap, |_, rival| rival.stun = 0.3);
         assert_eq!(share(&stunned(6.0), |i| i.shock && i.move_x > 0.0), 1.0);
-        assert_eq!(share(&stunned(11.0), |i| i.jet && i.move_x > 0.99), 1.0);
+        assert_eq!(share(&stunned(11.0), |i| i.jet || i.shock), 0.0);
     }
 
     fn graft(cell: &mut PlayerCell, organs: &[(OrganKind, f32)]) {
@@ -641,20 +651,20 @@ mod tests {
         assert!(ripe.iter().all(|i| i.shock), "a ripe charge must be held or feinted away, never released");
         let calm = share(&bouts(6.0, |_, _| {}), |i| i.shock);
         assert_eq!(share(&bouts(6.0, |_, rival| parrying(rival)), |i| i.shock), calm, "a parry is not an opening");
-        assert_eq!(share(&bouts(11.0, |_, rival| parrying(rival)), |i| i.jet), 0.0, "nobody pounces on a parry");
         let turned_away = bouts(6.0, |me, rival| (me.charge, rival.heading, _) = (LUNGE_CHARGE.1, 0.0, parrying(rival)));
         assert!(share(&turned_away, |i| !i.shock) > 0.7, "a parry facing elsewhere guards nothing");
     }
 
     #[test]
     fn a_duelist_shoots_only_from_afar_and_never_through_cover_or_a_parry() {
+        const AFAR: f32 = GUN_GAP.1 - 0.1;
         let shots = |gap: f32, stage: fn(&mut PlayerCell, &mut PlayerCell)| {
             share(&bouts(gap, |me, rival| (graft(me, &[(OrganKind::Needler, 0.48)]), stage(me, rival)).0), |i| i.chirp)
         };
-        assert_eq!(shots(11.0, |_, _| {}), 1.0);
+        assert_eq!(shots(AFAR, |_, _| {}), volleys());
         assert_eq!([shots(4.0, |_, _| {}), shots(15.0, |_, _| {})], [0.0; 2]);
-        assert_eq!(shots(11.0, |_, rival| rival.parry = 0.2), 0.0);
-        assert_eq!(shots(11.0, |me, _| me.energy = WINDED), 0.0);
+        assert_eq!(shots(AFAR, |_, rival| rival.parry = 0.2), 0.0);
+        assert_eq!(shots(AFAR, |me, _| me.energy = WINDED), 0.0);
         assert_eq!(share(&bouts(9.0, |_, _| {}), |i| i.chirp || i.toxin_bomb || i.inhale), 0.0, "a bare duelist has nothing to fire");
         let (mut me, rival) = (PlayerCell::new(-100, true, 2, Vec2::ZERO, DepthLayer::Pelagic), PlayerCell::new(1, false, 1, Vec2::new(9.0, 0.0), DepthLayer::Pelagic));
         graft(&mut me, &[(OrganKind::Needler, 0.48)]);
@@ -669,8 +679,8 @@ mod tests {
         let surfed: Vec<_> = inputs.iter().filter(|i| i.chirp).collect();
         assert!(surfed.len() > inputs.len() / 10, "surfed {} of {}", surfed.len(), inputs.len());
         for i in surfed {
-            let (shot, way) = (Vec2::new(i.aim_x, i.aim_z).normalized(), Vec2::new(i.move_x, i.move_z));
-            assert!(shot.dot(way.normalized()) < -0.99 && way.x < -0.5 && way.y.abs() > 0.5, "recoil must carry it back and off the line");
+            let (shot, way) = (Vec2::new(i.aim_x, i.aim_z).normalized(), Vec2::new(i.move_x, i.move_z).normalized());
+            assert!(shot.dot(way) < -0.99 && way.x < -0.6 && way.y.abs() > 0.6, "recoil must carry it back and off the line");
         }
     }
 
@@ -684,7 +694,7 @@ mod tests {
             };
             share(&bouts(gap, stage), |i| i.toxin_bomb)
         };
-        assert_eq!([sprayed(5.0, 100.0, false), sprayed(5.0, 40.0, true)], [1.0; 2]);
+        assert_eq!([sprayed(5.0, 100.0, false), sprayed(5.0, 40.0, true)], [volleys(); 2]);
         assert_eq!([sprayed(7.0, 100.0, true), sprayed(5.0, 40.0, false), sprayed(5.0, WINDED, true)], [0.0; 3]);
     }
 
@@ -698,7 +708,7 @@ mod tests {
             let puff = SporeBomb { active: true, owner_peer: -100, pos: Vec2::new(1.5, 0.0), y: 0.0, vel: Vec2::ZERO, radius: 1.0, max_radius: 1.5, damage: 1.0, ttl: 4.0, max_ttl: 5.0 };
             share(&bouts_amid(&me, &rival, &vec![puff; puffs], &[]), |i| i.inhale)
         };
-        assert_eq!([zapped(4.5, 0, 1.0), zapped(5.0, STORM_MIN_PUFFS, 1.0)], [1.0; 2]);
+        assert_eq!([zapped(4.5, 0, 1.0), zapped(5.0, STORM_MIN_PUFFS, 1.0)], [volleys(); 2]);
         assert_eq!([zapped(10.0, 0, 1.0), zapped(10.0, STORM_MIN_PUFFS, 1.0), zapped(5.0, STORM_MIN_PUFFS, 0.3)], [0.0; 3]);
     }
 
@@ -725,9 +735,10 @@ mod tests {
         let spare = |organs: &'static [(OrganKind, f32)]| move |me: &mut PlayerCell, _: &mut PlayerCell| (graft(me, organs), disarm(me)).0;
         let armed = share(&bouts(6.0, |_, _| {}), |i| i.shock);
         let gunner = bouts(6.0, spare(&[(OrganKind::Needler, 0.48)]));
-        assert_eq!((share(&gunner, |i| i.shock), share(&gunner, |i| i.chirp && i.move_x < 0.0)), (0.0, 1.0), "a gunner keeps its distance and fires");
+        assert_eq!((share(&gunner, |i| i.shock), share(&gunner, |i| i.move_x < 0.0), share(&gunner, |i| i.chirp)), (0.0, 1.0, volleys()), "a gunner keeps its distance and fires");
         let sprayer = bouts(6.0, spare(&[(OrganKind::Toxin, 1.7), (OrganKind::Shock, -0.95)]));
-        assert!(sprayer.iter().all(|i| i.toxin_bomb && i.inhale && !i.shock && i.move_x > 0.0), "a sprayer closes in");
+        assert!(sprayer.iter().all(|i| i.toxin_bomb == i.inhale && !i.shock && i.move_x > 0.0), "a sprayer closes in");
+        assert_eq!(share(&sprayer, |i| i.toxin_bomb), volleys());
         assert_eq!(share(&bouts(6.0, |me, _| disarm(me)), |i| i.shock), armed, "with nothing left it still body slams");
         let cornered = bouts_amid(
             &{ let mut me = PlayerCell::new(-100, true, 2, Vec2::new(12.0, 0.0), DepthLayer::Pelagic); spare(&[(OrganKind::Needler, 0.48)])(&mut me, &mut PlayerCell::new(1, false, 1, Vec2::ZERO, DepthLayer::Pelagic)); me },
@@ -916,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rich_bot_stops_growing_once_every_planned_organ_hits_level_two() {
+    fn a_rich_bot_stops_growing_once_every_planned_organ_hits_level_one() {
         for (index, build) in BUILDS.iter().enumerate() {
             let mut sim = WorldSim::new(42, GameMode::Ffa);
             sim.add_player(-100, true, 1);

@@ -61,7 +61,7 @@ const MONSOON_PUFFS: usize = 16;
 
 pub const DART_SPEED: f32 = 34.0;
 const HOMING: f32 = 1.3;
-const DART_LIFETIME: f32 = 0.52;
+const DART_LIFETIME: f32 = 0.34;
 pub(crate) const DART_RANGE: f32 = DART_SPEED * DART_LIFETIME * 0.8;
 pub(crate) const DART_ENERGY: f32 = 25.0;
 const RECOIL: f32 = 5.0;
@@ -892,7 +892,7 @@ impl WorldSim {
                 y: p.y,
                 vel: along * (DART_SPEED + socket.vel.dot(along) * 0.5),
                 ttl: DART_LIFETIME,
-                damage: (6.2 + punch * 4.2) / (1.0 + 0.32 * (spread.len() - 1) as f32) * if charged { RAILGUN_SHARE } else { 1.0 },
+                damage: (4.65 + punch * 3.15) / (1.0 + 0.32 * (spread.len() - 1) as f32) * if charged { RAILGUN_SHARE } else { 1.0 },
                 charged,
                 homing,
                 payload,
@@ -1013,8 +1013,8 @@ impl WorldSim {
             }
             if let Verdict::Landed(dealt) | Verdict::Blocked(dealt) = verdict {
                 let v = &mut self.players[i];
-                v.snare();
                 if d.charged {
+                    v.snare();
                     v.stun = v.stun.max(RAILGUN_STUN);
                 }
                 let out = v.body.mount_dir(mount).angle();
@@ -1175,10 +1175,15 @@ mod tests {
 
     #[test]
     fn a_raised_guard_no_longer_turns_a_dart_around() {
-        let mut sim = range([&[], &[(Reflexor, core::f32::consts::PI)]]);
-        sim.players[1].parry = 1.0;
-        shoot(&mut sim, Some(Payload::Shock));
-        assert!(hurt(&sim, 0) == 0.0 && hurt(&sim, 1) > 10.0 && sim.players[1].stun == CAPSULE_STUN, "{} {}", hurt(&sim, 0), hurt(&sim, 1));
+        let struck = |parry: f32| {
+            let mut sim = range([&[], &[(Reflexor, core::f32::consts::PI)]]);
+            sim.players[1].parry = parry;
+            shoot(&mut sim, Some(Payload::Shock));
+            (hurt(&sim, 0), hurt(&sim, 1), sim.players[1].stun)
+        };
+        let (shooter, target, stun) = struck(1.0);
+        assert_eq!((shooter, target, stun), struck(0.0));
+        assert!(shooter == 0.0 && target > 0.0 && stun == CAPSULE_STUN, "{shooter} {target} {stun}");
     }
 
     fn zap(coils: &[(OrganKind, f32)], hide: &[(OrganKind, f32)], apart: f32) -> WorldSim {

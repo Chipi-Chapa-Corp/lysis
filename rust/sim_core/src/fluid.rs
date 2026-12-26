@@ -26,6 +26,11 @@ pub struct FluidGrid {
     inv_cell: f32,
     push_scale: f32,
     band: Range<usize>,
+    active_radius: f32,
+    active_bound: f32,
+    row_k: [(usize, usize); N],
+    pending_dt: f32,
+    generation: u64,
     u: Vec<f32>,
     v: Vec<f32>,
     next_u: Vec<f32>,
@@ -40,31 +45,99 @@ impl FluidGrid {
         let push_scale = 1.0 / (WATER_DENSITY * cell_size * cell_size);
         let field = || vec![0.0; N * N];
         let checker = || [vec![0.0; N * HALF + 8], vec![0.0; N * HALF + 8]];
-        Self {
+        let default_radius = (world_extent - cell_size * 2.0).min(47.0);
+        let mut grid = Self {
             world_extent,
             calm_water: false,
             cell_size,
             inv_cell,
             push_scale,
             band: 1..N - 1,
+            active_radius: default_radius,
+            active_bound: world_extent,
+            row_k: [(1, HALF - 1); N],
+            pending_dt: 0.0,
+            generation: 0,
             u: field(),
             v: field(),
             next_u: field(),
             next_v: field(),
             pressure: checker(),
+        };
+        grid.rebuild_spans(default_radius);
+        grid
+    }
+
+    fn rebuild_spans(&mut self, radius: f32) {
+        self.active_radius = radius;
+        let half = N as f32 * 0.5;
+        let r2 = radius * radius;
+        let mut y_lo = N - 1;
+        let mut y_hi = 1;
+        let mut max_k_dist = 0usize;
+        for y in 0..N {
+            self.row_k[y] = (0, 0);
         }
+        for y in 2..N - 2 {
+            let dy = (y as f32 + 0.5 - half) * self.cell_size;
+            let rem = r2 - dy * dy;
+            if rem <= 0.0 {
+                continue;
+            }
+            let half_w = rem.sqrt() * self.inv_cell;
+            let x_lo = ((half - half_w).floor() as isize).clamp(2, (N - 2) as isize) as usize;
+            let x_hi = ((half + half_w).ceil() as isize).clamp(2, (N - 2) as isize) as usize;
+            let k_lo = (x_lo / 2).max(1);
+            let k_hi = ((x_hi + 1) / 2).min(HALF - 1);
+            if k_lo < k_hi {
+                let w = ((k_hi - k_lo + 7) & !7).min((HALF - 2) & !7);
+                if w > 0 {
+                    let mid = (k_lo + k_hi) / 2;
+                    let k0 = mid.saturating_sub(w / 2).max(1).min(HALF - 1 - w);
+                    let k1 = k0 + w;
+                    self.row_k[y] = (k0, k1);
+                    y_lo = y_lo.min(y);
+                    y_hi = y_hi.max(y + 1);
+                    max_k_dist = max_k_dist.max(k1.abs_diff(HALF / 2)).max(k0.abs_diff(HALF / 2));
+                }
+            }
+        }
+        self.band = y_lo..y_hi;
+        self.active_bound = (max_k_dist as f32 * 2.0 + 2.0) * self.cell_size;
+    }
+
+    pub(crate) fn constrain_radius(&mut self, radius: f32) {
+        let target = radius.clamp(16.0, 47.0);
+        if target + 4.0 <= self.active_radius {
+            self.u.fill(0.0);
+            self.v.fill(0.0);
+            self.next_u.fill(0.0);
+            self.next_v.fill(0.0);
+            self.pressure[0].fill(0.0);
+            self.pressure[1].fill(0.0);
+            self.rebuild_spans(target);
+            self.generation = self.generation.wrapping_add(1);
+        } else if target > self.active_radius {
+            self.rebuild_spans(target);
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn narrow(&mut self, low: f32, high: f32) {
         let row = |y: f32| ((y + self.world_extent) * self.inv_cell) as usize;
-        self.band = row(low).max(1)..row(high).min(N - 1);
+        let lo = row(low).max(2);
+        let hi = row(high).min(N - 2);
+        self.band = lo.max(self.band.start)..hi.min(self.band.end);
     }
 
     #[inline]
     fn locate(&self, p: Vec2) -> (usize, f32, f32) {
         let limit = N as f32 - 1.001;
-        let gx = ((p.x + self.world_extent) * self.inv_cell - 0.5).max(0.0).min(limit);
-        let gy = ((p.y + self.world_extent) * self.inv_cell - 0.5).max(0.0).min(limit);
+        let gx = ((p.x + self.world_extent) * self.inv_cell - 0.5).clamp(0.0, limit);
+        let gy = ((p.y + self.world_extent) * self.inv_cell - 0.5).clamp(0.0, limit);
         let (x, y) = (gx as usize, gy as usize);
         (y * N + x, gx - x as f32, gy - y as f32)
     }
@@ -110,7 +183,7 @@ impl FluidGrid {
 
     #[inline]
     pub fn sample(&self, p: Vec2) -> Vec2 {
-        if self.calm_water {
+        if self.calm_water || p.x.abs() > self.active_bound || p.y.abs() > self.active_bound {
             return Vec2::ZERO;
         }
         let (i, tx, ty) = self.locate(p);
@@ -143,29 +216,48 @@ impl FluidGrid {
         };
         let x_span = span(center.x);
         for y in span(center.y) {
+            let (k0, k1) = self.row_k[y];
+            if k0 >= k1 {
+                continue;
+            }
+            let x_lo = x_span.start.max(k0 * 2);
+            let x_hi = x_span.end.min(k1 * 2);
+            if x_lo >= x_hi {
+                continue;
+            }
             let ry = (y as f32 + 0.5 - half) * cell - center.y;
             let ry2 = ry * ry;
             let row = y * N;
-            for x in x_span.clone() {
+            for x in x_lo..x_hi {
                 let rx = (x as f32 + 0.5 - half) * cell - center.x;
                 let dist_sq = rx * rx + ry2;
                 if dist_sq > 0.04 && dist_sq < r2 {
                     let dist = dist_sq.sqrt();
                     let factor = (1.0 - dist * inv_radius) / dist;
+                    let du = (-ry * swirl - rx * pull) * factor;
+                    let dv = (rx * swirl - ry * pull) * factor;
                     let idx = row + x;
                     unsafe {
-                        *self.u.get_unchecked_mut(idx) += (-ry * swirl - rx * pull) * factor;
-                        *self.v.get_unchecked_mut(idx) += (rx * swirl - ry * pull) * factor;
+                        *self.u.get_unchecked_mut(idx) += du;
+                        *self.v.get_unchecked_mut(idx) += dv;
                     }
                 }
             }
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn step(&mut self, dt: f32, time: f32) {
         if self.calm_water {
             return;
         }
+        self.pending_dt += dt;
+        if self.pending_dt < 1.0 / 65.0 {
+            return;
+        }
+        let dt = self.pending_dt;
+        self.pending_dt = 0.0;
+
         let band = self.band.clone();
         if band.is_empty() {
             return;
@@ -192,12 +284,14 @@ impl FluidGrid {
         let limit = N as f32 - 1.001;
 
         let mut curl_ring = [[0.0_f32; N]; CURL_RING];
+        let mut curl_span = [(0usize, 0usize); CURL_RING];
         let mut div_ring = [[[0.0_f32; DIV_STRIDE]; DIV_RING]; 2];
 
         let stages = PRESSURE_SWEEPS * 2;
         let grad_lag = 3 + stages;
         let advect_lag = 4 + stages;
         let total_steps = band.len() + advect_lag;
+        let row_k = &self.row_k;
 
         for step in 0..total_steps {
             let y_stir = band.start + step;
@@ -206,38 +300,63 @@ impl FluidGrid {
                 let ns = rs * step_c + rc * step_s;
                 rc = rc * step_c - rs * step_s;
                 rs = ns;
-                stir_row(&mut self.u, &mut self.v, &columns, y_stir, row_gain);
+                let (k0, k1) = row_k[y_stir];
+                if k0 < k1 {
+                    stir_row(&mut self.u, &mut self.v, &columns, y_stir, row_gain, k0 * 2, k1 * 2);
+                }
             }
             if step >= 1 {
                 let y_curl = band.start + step - 1;
                 if y_curl < band.end {
-                    compute_curl_row(&self.u, &self.v, &mut curl_ring[y_curl & (CURL_RING - 1)], y_curl);
+                    let slot = y_curl & (CURL_RING - 1);
+                    let (old_x0, old_x1) = curl_span[slot];
+                    let (k0, k1) = row_k[y_curl];
+                    let (x0, x1) = (k0 * 2, k1 * 2);
+                    if old_x0 < x0 {
+                        curl_ring[slot][old_x0..x0.min(old_x1)].fill(0.0);
+                    }
+                    if old_x1 > x1 {
+                        curl_ring[slot][x1.max(old_x0)..old_x1].fill(0.0);
+                    }
+                    curl_span[slot] = (x0, x1);
+                    if k0 < k1 {
+                        compute_curl_row(&self.u, &self.v, &mut curl_ring[slot], y_curl, x0, x1);
+                    }
                 }
             }
             if step >= 2 {
                 let y_vort = band.start + step - 2;
                 if y_vort >= vort_start && y_vort < vort_end {
-                    let ca = &curl_ring[(y_vort - 1) & (CURL_RING - 1)];
-                    let ch = &curl_ring[y_vort & (CURL_RING - 1)];
-                    let cb = &curl_ring[(y_vort + 1) & (CURL_RING - 1)];
-                    apply_vorticity_row(ca, ch, cb, &mut self.u, &mut self.v, y_vort, vort_scale);
+                    let (k0, k1) = row_k[y_vort];
+                    if k0 < k1 {
+                        let ca = &curl_ring[(y_vort - 1) & (CURL_RING - 1)];
+                        let ch = &curl_ring[y_vort & (CURL_RING - 1)];
+                        let cb = &curl_ring[(y_vort + 1) & (CURL_RING - 1)];
+                        apply_vorticity_row(ca, ch, cb, &mut self.u, &mut self.v, y_vort, vort_scale, k0 * 2, k1 * 2);
+                    }
                 }
             }
             if step >= 3 {
                 let y_div = band.start + step - 3;
                 if y_div < band.end {
-                    let slot = y_div & (DIV_RING - 1);
-                    let [d0, d1] = &mut div_ring;
-                    compute_divergence_row(&self.u, &self.v, &mut d0[slot], &mut d1[slot], y_div);
+                    let (k0, k1) = row_k[y_div];
+                    if k0 < k1 {
+                        let slot = y_div & (DIV_RING - 1);
+                        let [d0, d1] = &mut div_ring;
+                        compute_divergence_row(&self.u, &self.v, &mut d0[slot], &mut d1[slot], y_div, k0, k1);
+                    }
                 }
                 for k in 0..stages {
                     if step >= 3 + k {
                         let y = band.start + step - 3 - k;
                         if y < band.end {
-                            let color = 1 - (k & 1);
-                            let [even, odd] = &mut self.pressure;
-                            let (mine, other) = if color == 0 { (even, &*odd) } else { (odd, &*even) };
-                            relax_row(mine, other, &div_ring[color][y & (DIV_RING - 1)], y, color);
+                            let (k0, k1) = row_k[y];
+                            if k0 < k1 {
+                                let color = 1 - (k & 1);
+                                let [even, odd] = &mut self.pressure;
+                                let (mine, other) = if color == 0 { (even, &*odd) } else { (odd, &*even) };
+                                relax_row(mine, other, &div_ring[color][y & (DIV_RING - 1)], y, color, k0, k1);
+                            }
                         }
                     }
                 }
@@ -245,37 +364,26 @@ impl FluidGrid {
             if step >= grad_lag {
                 let y_grad = band.start + step - grad_lag;
                 if y_grad < band.end {
-                    apply_gradient_row(&self.pressure, &mut self.u, &mut self.v, y_grad);
+                    let (k0, k1) = row_k[y_grad];
+                    if k0 < k1 {
+                        apply_gradient_row(&self.pressure, &mut self.u, &mut self.v, y_grad, k0, k1);
+                    }
                 }
             }
             if step >= advect_lag {
                 let y_adv = band.start + step - advect_lag;
                 if y_adv < band.end {
-                    advect_row(&self.u, &self.v, &mut self.next_u, &mut self.next_v, y_adv, reach, keep, limit);
-                    let row = y_adv * N;
-                    unsafe {
-                        *self.next_u.get_unchecked_mut(row) = 0.0;
-                        *self.next_v.get_unchecked_mut(row) = 0.0;
-                        *self.next_u.get_unchecked_mut(row + N - 1) = 0.0;
-                        *self.next_v.get_unchecked_mut(row + N - 1) = 0.0;
+                    let (k0, k1) = row_k[y_adv];
+                    if k0 < k1 {
+                        advect_row(&self.u, &self.v, &mut self.next_u, &mut self.next_v, y_adv, reach, keep, limit, k0 * 2, k1 * 2);
                     }
                 }
             }
         }
 
-        if band == (1..N - 1) {
-            self.next_u[..N].copy_from_slice(&self.u[..N]);
-            self.next_v[..N].copy_from_slice(&self.v[..N]);
-            let last = (N - 1) * N;
-            self.next_u[last..].copy_from_slice(&self.u[last..]);
-            self.next_v[last..].copy_from_slice(&self.v[last..]);
-            core::mem::swap(&mut self.u, &mut self.next_u);
-            core::mem::swap(&mut self.v, &mut self.next_v);
-        } else {
-            let fresh = band.start * N..band.end * N;
-            self.u[fresh.clone()].swap_with_slice(&mut self.next_u[fresh.clone()]);
-            self.v[fresh.clone()].swap_with_slice(&mut self.next_v[fresh]);
-        }
+        core::mem::swap(&mut self.u, &mut self.next_u);
+        core::mem::swap(&mut self.v, &mut self.next_v);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn mean_divergence(&self) -> f32 {
@@ -339,7 +447,7 @@ unsafe fn blend_unchecked(field: &[f32], i: usize, tx: f32, ty: f32) -> f32 {
 }
 
 #[inline]
-fn stir_row(u: &mut [f32], v: &mut [f32], columns: &[f32; N], y: usize, row_gain: f32) {
+fn stir_row(u: &mut [f32], v: &mut [f32], columns: &[f32; N], y: usize, row_gain: f32, x0: usize, x1: usize) {
     let base = y * N;
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     unsafe {
@@ -347,28 +455,23 @@ fn stir_row(u: &mut [f32], v: &mut [f32], columns: &[f32; N], y: usize, row_gain
         let up = u.as_mut_ptr().add(base);
         let vp = v.as_mut_ptr().add(base);
         let cp = columns.as_ptr();
-        let mut x = 1;
-        while x + 8 <= N - 1 {
+        let mut x = x0;
+        while x < x1 {
             _mm256_storeu_ps(up.add(x), _mm256_add_ps(_mm256_loadu_ps(up.add(x)), rv));
             _mm256_storeu_ps(vp.add(x), _mm256_add_ps(_mm256_loadu_ps(vp.add(x)), _mm256_loadu_ps(cp.add(x))));
             x += 8;
         }
-        while x < N - 1 {
-            *up.add(x) += row_gain;
-            *vp.add(x) += *cp.add(x);
-            x += 1;
-        }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        let inner = base + 1..base + N - 1;
+        let inner = base + x0..base + x1;
         u[inner.clone()].iter_mut().for_each(|val| *val += row_gain);
-        v[inner].iter_mut().zip(&columns[1..N - 1]).for_each(|(val, col)| *val += col);
+        v[inner].iter_mut().zip(&columns[x0..x1]).for_each(|(val, col)| *val += col);
     }
 }
 
 #[inline]
-fn compute_curl_row(u: &[f32], v: &[f32], curl_row: &mut [f32; N], y: usize) {
+fn compute_curl_row(u: &[f32], v: &[f32], curl_row: &mut [f32; N], y: usize, x0: usize, x1: usize) {
     let row = y * N;
     let above = (y - 1) * N;
     let below = (y + 1) * N;
@@ -379,28 +482,24 @@ fn compute_curl_row(u: &[f32], v: &[f32], curl_row: &mut [f32; N], y: usize) {
         let ua = u.as_ptr().add(above);
         let ub = u.as_ptr().add(below);
         let cp = curl_row.as_mut_ptr();
-        let mut x = 1;
-        while x + 8 <= N - 1 {
+        let mut x = x0;
+        while x < x1 {
             let dv = _mm256_sub_ps(_mm256_loadu_ps(vp.add(x + 1)), _mm256_loadu_ps(vp.add(x - 1)));
             let du = _mm256_sub_ps(_mm256_loadu_ps(ua.add(x)), _mm256_loadu_ps(ub.add(x)));
             _mm256_storeu_ps(cp.add(x), _mm256_mul_ps(_mm256_add_ps(dv, du), half));
             x += 8;
         }
-        let x = N - 9;
-        let dv = _mm256_sub_ps(_mm256_loadu_ps(vp.add(x + 1)), _mm256_loadu_ps(vp.add(x - 1)));
-        let du = _mm256_sub_ps(_mm256_loadu_ps(ua.add(x)), _mm256_loadu_ps(ub.add(x)));
-        _mm256_storeu_ps(cp.add(x), _mm256_mul_ps(_mm256_add_ps(dv, du), half));
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        for x in 1..N - 1 {
+        for x in x0..x1 {
             curl_row[x] = (v[row + x + 1] - v[row + x - 1] - u[below + x] + u[above + x]) * 0.5;
         }
     }
 }
 
 #[inline]
-fn apply_vorticity_row(above: &[f32; N], here: &[f32; N], below: &[f32; N], u: &mut [f32], v: &mut [f32], y: usize, scale: f32) {
+fn apply_vorticity_row(above: &[f32; N], here: &[f32; N], below: &[f32; N], u: &mut [f32], v: &mut [f32], y: usize, scale: f32, x0: usize, x1: usize) {
     let row = y * N;
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     unsafe {
@@ -412,8 +511,8 @@ fn apply_vorticity_row(above: &[f32; N], here: &[f32; N], below: &[f32; N], u: &
         let cb = below.as_ptr();
         let up = u.as_mut_ptr().add(row);
         let vp = v.as_mut_ptr().add(row);
-        let mut x = 2;
-        while x + 8 <= N - 2 {
+        let mut x = x0;
+        while x < x1 {
             let sx = _mm256_sub_ps(
                 _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ch.add(x + 1))),
                 _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ch.add(x - 1))),
@@ -428,19 +527,10 @@ fn apply_vorticity_row(above: &[f32; N], here: &[f32; N], below: &[f32; N], u: &
             _mm256_storeu_ps(vp.add(x), _mm256_fnmadd_ps(sx, gain, _mm256_loadu_ps(vp.add(x))));
             x += 8;
         }
-        let s4 = _mm_set1_ps(-0.0);
-        let e4 = _mm_set1_ps(1e-6);
-        let sc4 = _mm_set1_ps(scale);
-        let sx = _mm_sub_ps(_mm_andnot_ps(s4, _mm_loadu_ps(ch.add(x + 1))), _mm_andnot_ps(s4, _mm_loadu_ps(ch.add(x - 1))));
-        let sy = _mm_sub_ps(_mm_andnot_ps(s4, _mm_loadu_ps(cb.add(x))), _mm_andnot_ps(s4, _mm_loadu_ps(ca.add(x))));
-        let inv_mag = _mm_rsqrt_ps(_mm_fmadd_ps(sx, sx, _mm_fmadd_ps(sy, sy, e4)));
-        let gain = _mm_mul_ps(_mm_mul_ps(_mm_loadu_ps(ch.add(x)), sc4), inv_mag);
-        _mm_storeu_ps(up.add(x), _mm_fmadd_ps(sy, gain, _mm_loadu_ps(up.add(x))));
-        _mm_storeu_ps(vp.add(x), _mm_fnmadd_ps(sx, gain, _mm_loadu_ps(vp.add(x))));
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        for x in 2..N - 2 {
+        for x in x0..x1 {
             let sx = here[x + 1].abs() - here[x - 1].abs();
             let sy = below[x].abs() - above[x].abs();
             let gain = here[x] * scale / ((sx * sx + sy * sy).sqrt() + 1e-3);
@@ -451,39 +541,30 @@ fn apply_vorticity_row(above: &[f32; N], here: &[f32; N], below: &[f32; N], u: &
 }
 
 #[inline]
-fn compute_divergence_row(u: &[f32], v: &[f32], div0: &mut [f32; DIV_STRIDE], div1: &mut [f32; DIV_STRIDE], y: usize) {
+fn compute_divergence_row(u: &[f32], v: &[f32], div0: &mut [f32; DIV_STRIDE], div1: &mut [f32; DIV_STRIDE], y: usize, k0: usize, k1: usize) {
     let row = y * N;
     let above = (y - 1) * N;
     let below = (y + 1) * N;
-    let mut d = [0.0_f32; N];
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     unsafe {
         let half = _mm256_set1_ps(0.5);
         let up = u.as_ptr().add(row);
         let va = v.as_ptr().add(above);
         let vb = v.as_ptr().add(below);
-        let dp = d.as_mut_ptr();
-        let mut x = 1;
-        while x + 8 <= N - 1 {
-            let du = _mm256_sub_ps(_mm256_loadu_ps(up.add(x + 1)), _mm256_loadu_ps(up.add(x - 1)));
-            let dv = _mm256_sub_ps(_mm256_loadu_ps(vb.add(x)), _mm256_loadu_ps(va.add(x)));
-            _mm256_storeu_ps(dp.add(x), _mm256_mul_ps(_mm256_add_ps(du, dv), half));
-            x += 8;
-        }
-        let x = N - 9;
-        let du = _mm256_sub_ps(_mm256_loadu_ps(up.add(x + 1)), _mm256_loadu_ps(up.add(x - 1)));
-        let dv = _mm256_sub_ps(_mm256_loadu_ps(vb.add(x)), _mm256_loadu_ps(va.add(x)));
-        _mm256_storeu_ps(dp.add(x), _mm256_mul_ps(_mm256_add_ps(du, dv), half));
-
         let (p0, p1) = if y & 1 == 0 {
             (div0.as_mut_ptr(), div1.as_mut_ptr())
         } else {
             (div1.as_mut_ptr(), div0.as_mut_ptr())
         };
-        let mut k = 0;
-        while k < HALF {
-            let lo = _mm256_loadu_ps(dp.add(k * 2));
-            let hi = _mm256_loadu_ps(dp.add(k * 2 + 8));
+        let mut k = k0;
+        while k < k1 {
+            let x = k * 2;
+            let du0 = _mm256_sub_ps(_mm256_loadu_ps(up.add(x + 1)), _mm256_loadu_ps(up.add(x - 1)));
+            let dv0 = _mm256_sub_ps(_mm256_loadu_ps(vb.add(x)), _mm256_loadu_ps(va.add(x)));
+            let lo = _mm256_mul_ps(_mm256_add_ps(du0, dv0), half);
+            let du1 = _mm256_sub_ps(_mm256_loadu_ps(up.add(x + 9)), _mm256_loadu_ps(up.add(x + 7)));
+            let dv1 = _mm256_sub_ps(_mm256_loadu_ps(vb.add(x + 8)), _mm256_loadu_ps(va.add(x + 8)));
+            let hi = _mm256_mul_ps(_mm256_add_ps(du1, dv1), half);
             let a = _mm256_permute2f128_ps(lo, hi, 0x20);
             let b = _mm256_permute2f128_ps(lo, hi, 0x31);
             _mm256_storeu_ps(p0.add(k), _mm256_shuffle_ps(a, b, 0x88));
@@ -493,37 +574,34 @@ fn compute_divergence_row(u: &[f32], v: &[f32], div0: &mut [f32; DIV_STRIDE], di
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        for x in 1..N - 1 {
-            d[x] = (u[row + x + 1] - u[row + x - 1] + v[below + x] - v[above + x]) * 0.5;
-        }
         let (even_out, odd_out) = if y & 1 == 0 { (div0, div1) } else { (div1, div0) };
-        for k in 0..HALF {
-            even_out[k] = d[k * 2];
-            odd_out[k] = d[k * 2 + 1];
+        for k in k0..k1 {
+            let x0 = k * 2;
+            even_out[k] = (u[row + x0 + 1] - u[row + x0 - 1] + v[below + x0] - v[above + x0]) * 0.5;
+            let x1 = x0 + 1;
+            odd_out[k] = (u[row + x1 + 1] - u[row + x1 - 1] + v[below + x1] - v[above + x1]) * 0.5;
         }
     }
 }
 
 #[inline]
-fn relax_row(mine: &mut [f32], other: &[f32], div_row: &[f32; DIV_STRIDE], y: usize, color: usize) {
+fn relax_row(mine: &mut [f32], other: &[f32], div_row: &[f32; DIV_STRIDE], y: usize, color: usize, k0: usize, k1: usize) {
     let start = (y + color) & 1;
-    let width = HALF - 1;
-    let offset = 1 - start;
-    let first = y * HALF + offset;
+    let row = y * HALF;
     let keep_old = 1.0 - OVER_RELAXATION;
     let omega_q = OVER_RELAXATION * 0.25;
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     unsafe {
         let vkeep = _mm256_set1_ps(keep_old);
         let vomega = _mm256_set1_ps(omega_q);
-        let lp = other.as_ptr().add(first + start - 1);
-        let rp = other.as_ptr().add(first + start);
-        let ap = other.as_ptr().add(first - HALF);
-        let bp = other.as_ptr().add(first + HALF);
-        let dp = div_row.as_ptr().add(offset);
-        let hp = mine.as_mut_ptr().add(first);
-        let mut k = 0;
-        while k < 88 {
+        let lp = other.as_ptr().add(row + start - 1);
+        let rp = other.as_ptr().add(row + start);
+        let ap = other.as_ptr().add(row - HALF);
+        let bp = other.as_ptr().add(row + HALF);
+        let dp = div_row.as_ptr();
+        let hp = mine.as_mut_ptr().add(row);
+        let mut k = k0;
+        while k < k1 {
             let s0 = _mm256_add_ps(_mm256_loadu_ps(lp.add(k)), _mm256_loadu_ps(rp.add(k)));
             let s1 = _mm256_add_ps(_mm256_loadu_ps(ap.add(k)), _mm256_loadu_ps(bp.add(k)));
             let diff = _mm256_sub_ps(_mm256_add_ps(s0, s1), _mm256_loadu_ps(dp.add(k)));
@@ -531,31 +609,18 @@ fn relax_row(mine: &mut [f32], other: &[f32], div_row: &[f32; DIV_STRIDE], y: us
             _mm256_storeu_ps(hp.add(k), _mm256_fmadd_ps(vomega, diff, _mm256_mul_ps(vkeep, cur)));
             k += 8;
         }
-        let saved = *hp.add(width);
-        let s0 = _mm256_add_ps(_mm256_loadu_ps(lp.add(88)), _mm256_loadu_ps(rp.add(88)));
-        let s1 = _mm256_add_ps(_mm256_loadu_ps(ap.add(88)), _mm256_loadu_ps(bp.add(88)));
-        let diff = _mm256_sub_ps(_mm256_add_ps(s0, s1), _mm256_loadu_ps(dp.add(88)));
-        let cur = _mm256_loadu_ps(hp.add(88));
-        _mm256_storeu_ps(hp.add(88), _mm256_fmadd_ps(vomega, diff, _mm256_mul_ps(vkeep, cur)));
-        *hp.add(width) = saved;
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        let left = &other[first + start - 1..][..width];
-        let right = &other[first + start..][..width];
-        let above = &other[first - HALF..][..width];
-        let below = &other[first + HALF..][..width];
-        let div = &div_row[offset..][..width];
-        let here = &mut mine[first..][..width];
-        for k in 0..width {
-            let around = left[k] + right[k] + above[k] + below[k];
-            here[k] = keep_old * here[k] + omega_q * (around - div[k]);
+        for k in k0..k1 {
+            let around = other[row + k + start - 1] + other[row + k + start] + other[row - HALF + k] + other[row + HALF + k];
+            mine[row + k] = keep_old * mine[row + k] + omega_q * (around - div_row[k]);
         }
     }
 }
 
 #[inline]
-fn apply_gradient_row(pressure: &[Vec<f32>; 2], u: &mut [f32], v: &mut [f32], y: usize) {
+fn apply_gradient_row(pressure: &[Vec<f32>; 2], u: &mut [f32], v: &mut [f32], y: usize, k0: usize, k1: usize) {
     let row_p = y * HALF;
     let row_u = y * N;
     let (pe, po) = if y & 1 == 0 { (&pressure[1], &pressure[0]) } else { (&pressure[0], &pressure[1]) };
@@ -571,11 +636,8 @@ fn apply_gradient_row(pressure: &[Vec<f32>; 2], u: &mut [f32], v: &mut [f32], y:
         let up = u.as_mut_ptr().add(row_u);
         let vp = v.as_mut_ptr().add(row_u);
 
-        *up.add(1) -= (*pop.add(1) - *pop) * 0.5;
-        *vp.add(1) -= (*pob - *poa) * 0.5;
-
-        let mut k = 1;
-        while k + 8 <= HALF - 1 {
+        let mut k = k0;
+        while k < k1 {
             let due = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(pep.add(k)), _mm256_loadu_ps(pep.add(k - 1))), half);
             let duo = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(pop.add(k + 1)), _mm256_loadu_ps(pop.add(k))), half);
             let ulo = _mm256_unpacklo_ps(due, duo);
@@ -596,34 +658,16 @@ fn apply_gradient_row(pressure: &[Vec<f32>; 2], u: &mut [f32], v: &mut [f32], y:
             _mm256_storeu_ps(vp.add(x + 8), _mm256_sub_ps(_mm256_loadu_ps(vp.add(x + 8)), dv1));
             k += 8;
         }
-        while k < HALF - 1 {
-            let x = k * 2;
-            *up.add(x) -= (*pep.add(k) - *pep.add(k - 1)) * 0.5;
-            *vp.add(x) -= (*peb.add(k) - *pea.add(k)) * 0.5;
-            *up.add(x + 1) -= (*pop.add(k + 1) - *pop.add(k)) * 0.5;
-            *vp.add(x + 1) -= (*pob.add(k) - *poa.add(k)) * 0.5;
-            k += 1;
-        }
-        let last = HALF - 1;
-        let x = last * 2;
-        *up.add(x) -= (*pep.add(last) - *pep.add(last - 1)) * 0.5;
-        *vp.add(x) -= (*peb.add(last) - *pea.add(last)) * 0.5;
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        u[row_u + 1] -= (po[row_p + 1] - po[row_p]) * 0.5;
-        v[row_u + 1] -= (po[row_p + HALF] - po[row_p - HALF]) * 0.5;
-        for k in 1..HALF - 1 {
+        for k in k0..k1 {
             let x = k * 2;
             u[row_u + x] -= (pe[row_p + k] - pe[row_p + k - 1]) * 0.5;
             v[row_u + x] -= (pe[row_p + HALF + k] - pe[row_p - HALF + k]) * 0.5;
             u[row_u + x + 1] -= (po[row_p + k + 1] - po[row_p + k]) * 0.5;
             v[row_u + x + 1] -= (po[row_p + HALF + k] - po[row_p - HALF + k]) * 0.5;
         }
-        let last = HALF - 1;
-        let x = last * 2;
-        u[row_u + x] -= (pe[row_p + last] - pe[row_p + last - 1]) * 0.5;
-        v[row_u + x] -= (pe[row_p + HALF + last] - pe[row_p - HALF + last]) * 0.5;
     }
 }
 
@@ -671,7 +715,18 @@ unsafe fn advect_chunk_fallback(
 }
 
 #[inline]
-fn advect_row(u: &[f32], v: &[f32], next_u: &mut [f32], next_v: &mut [f32], y: usize, reach: f32, keep: f32, limit: f32) {
+fn advect_row(
+    u: &[f32],
+    v: &[f32],
+    next_u: &mut [f32],
+    next_v: &mut [f32],
+    y: usize,
+    reach: f32,
+    keep: f32,
+    limit: f32,
+    x0: usize,
+    x1: usize,
+) {
     let row = y * N;
     let limit_sq = SPEED_LIMIT * SPEED_LIMIT;
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -689,8 +744,8 @@ fn advect_row(u: &[f32], v: &[f32], next_u: &mut [f32], next_v: &mut [f32], y: u
         let above = row - N;
         let below = row + N;
 
-        let mut x = 1;
-        loop {
+        let mut x = x0;
+        while x < x1 {
             let uc = _mm256_loadu_ps(up.add(row + x));
             let vc = _mm256_loadu_ps(vp.add(row + x));
             let ux = _mm256_mul_ps(uc, vreach);
@@ -728,18 +783,12 @@ fn advect_row(u: &[f32], v: &[f32], next_u: &mut [f32], next_v: &mut [f32], y: u
             } else {
                 advect_chunk_fallback(u, v, nup, nvp, y, x, reach, keep, limit, limit_sq);
             }
-            if x == N - 9 {
-                break;
-            }
             x += 8;
-            if x > N - 9 {
-                x = N - 9;
-            }
         }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        for x in 1..N - 1 {
+        for x in x0..x1 {
             let idx = row + x;
             let fx = (x as f32 - u[idx] * reach).max(0.0).min(limit);
             let fy = (y as f32 - v[idx] * reach).max(0.0).min(limit);

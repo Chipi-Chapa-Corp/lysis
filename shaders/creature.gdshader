@@ -279,23 +279,6 @@ float map_d(vec3 p, int near) {
 	return d;
 }
 
-Skin map(vec3 p, int near) {
-	vec3 q = relax(p);
-	float body_d = hull(q);
-	Skin s = solo ? Skin(1e2, 0.0, 0.0, 0.0, 0.0, 0.0) : torso(q, body_d);
-	if (near >> ARM_BITS > 0) {
-		s = fuse(s, Skin(limbs(p, near) * 0.85, 0.0, 1.0, 0.0, 0.0, 0.0), 0.24);
-	}
-	for (int left = near & ((1 << ARM_BITS) - 1); left > 0; left &= left - 1) {
-		int i = findLSB(left);
-		s = fuse(s, organ(i, q, body_d), abs(organ_what[i].x - 6.5) < 1.0 ? 0.025 : 0.09);
-	}
-	if (lysis > 0.0) {
-		s.d = smax(s.d, eaten(q) * 0.7, 0.05);
-	}
-	return s;
-}
-
 int within_reach(vec3 from, vec3 dir, float far, inout vec2 span) {
 	int total = organ_count + arms;
 	if (total == 0) {
@@ -341,13 +324,17 @@ vec3 wet_spec(vec3 world, vec3 n, vec3 v, float shadow, float caust) {
 	const float a2 = 0.0081;
 	float denom = nh * nh * (a2 - 1.0) + 1.0;
 	float glint = a2 / (denom * denom * 2.60);
-	float fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+	float omv = 1.0 - nv;
+	float omv2 = omv * omv;
+	float fresnel = 0.04 + 0.96 * (omv2 * omv2 * omv);
 	vec3 sun_col = SUN_COLOR * (0.62 + 0.85 * caust) * shadow;
 	vec3 color = sun_col * (glint * fresnel * nl * 1.6);
 	color += surroundings(reflect(-v, n)) * (fresnel * 0.775 * 1.5);
-	vec3 to_spark = ocean_spark.xyz - world;
-	float reach = 1.0 / (0.6 + dot(to_spark, to_spark) * 0.16);
-	color += SPARK_COLOR * (0.09 * ocean_spark.w * reach * (0.10 + max(dot(n, normalize(to_spark)), 0.0)) * 2.2);
+	if (ocean_spark.w > 0.001) {
+		vec3 to_spark = ocean_spark.xyz - world;
+		float reach = 1.0 / (0.6 + dot(to_spark, to_spark) * 0.16);
+		color += SPARK_COLOR * (0.09 * ocean_spark.w * reach * (0.10 + max(dot(n, normalize(to_spark)), 0.0)) * 2.2);
+	}
 	return color;
 }
 
@@ -395,13 +382,13 @@ float lamp(vec3 out_dir, vec3 sun) {
 	return 0.30 + 0.95 * pow(0.5 + 0.5 * dot(normalize(out_dir), sun), 1.6);
 }
 
-void add_hoses(inout Matter m, vec3 q, vec3 sun, vec2 coil_dir[4]) {
+void add_hoses(inout Matter m, vec3 q, vec3 sun) {
 	for (int i = 0; i < coils; i++) {
 		vec2 rel = q.xz - coil[i].xy;
 		if (dot(rel, rel) > 0.64) {
 			continue;
 		}
-		vec2 out_dir = coil_dir[i];
+		vec2 out_dir = vec2(cos(coil[i].z), sin(coil[i].z));
 		vec3 p = vec3(dot(rel, out_dir), q.y - 0.08, dot(rel, vec2(-out_dir.y, out_dir.x)));
 		float phase = TIME * 1.3 + float(i) * 2.4;
 		vec3 c = p - vec3(-0.34, 0.02 * sin(phase * 1.7), 0.035 * sin(phase));
@@ -424,9 +411,9 @@ void add_hoses(inout Matter m, vec3 q, vec3 sun, vec2 coil_dir[4]) {
 	}
 }
 
-Matter cytosol(vec3 q, float d, vec3 sun, float beat, mat2 drift_rot, vec2 coil_dir[4], bool check_coil) {
+Matter cytosol(vec3 q, float d, vec3 sun, float beat, mat2 drift_scale, bool check_coil) {
 	float ecto = smoothstep(0.015, 0.16, -d);
-	vec2 e = drift_rot * (q.xz * vec2(INV_HALF_LENGTH, INV_HALF_WIDTH));
+	vec2 e = drift_scale * q.xz;
 	vec2 silt = textureLod(ocean_noise, vec3(e.x, q.y, e.y) * 0.62 + seed, 0.0).rg;
 	float top = mix(0.55, 1.10, smoothstep(-0.30, 0.42, q.y));
 	Matter m = Matter(plasma * mix(0.70, 1.25, silt.r) * top, ecto * (0.55 + 0.75 * smoothstep(0.35, 0.70, silt.r)) * (solo ? 4.0 : 1.0));
@@ -444,7 +431,7 @@ Matter cytosol(vec3 q, float d, vec3 sun, float beat, mat2 drift_rot, vec2 coil_
 	}
 
 	if (check_coil) {
-		add_hoses(m, q, sun, coil_dir);
+		add_hoses(m, q, sun);
 	}
 	for (int i = 0; i < meals; i++) {
 		float size = meal[i].w;
@@ -473,21 +460,22 @@ vec4 interior(vec3 from, vec3 q0, vec3 dir, vec3 sun, float jitter, float beat, 
 	vec3 sum = vec3(0.0);
 	float clear = 1.0;
 	mat2 drift_rot = turn(TIME * 0.07);
-	vec2 coil_dir[4];
+	mat2 drift_scale = mat2(drift_rot[0] * INV_HALF_LENGTH, drift_rot[1] * INV_HALF_WIDTH);
 	bool near_coil = false;
 	for (int i = 0; i < coils; i++) {
-		coil_dir[i] = vec2(cos(coil[i].z), sin(coil[i].z));
 		vec2 rel = q0.xz - coil[i].xy;
 		if (dot(rel, rel) < 1.10) {
 			near_coil = true;
 		}
 	}
-	int steps = near_coil ? 15 : 8;
-	float stride = near_coil ? 0.092 : 0.155;
+	vec3 dq = (relax(from + dir * 0.75) - q0) * (1.0 / 0.75);
+	int steps = near_coil ? 10 : 6;
+	float stride = near_coil ? 0.135 : 0.205;
 	bool is_intact = intact();
 	for (int i = 0; i < steps && clear > 0.03; i++) {
-		vec3 at = from + dir * ((float(i) + jitter) * stride);
-		vec3 q = relax(at);
+		float dist = (float(i) + jitter) * stride;
+		vec3 at = from + dir * dist;
+		vec3 q = q0 + dq * dist;
 		float d = vessel(at, q, near);
 		if (q.x > 0.55) {
 			d = max(d, -gullet(q));
@@ -504,7 +492,7 @@ vec4 interior(vec3 from, vec3 q0, vec3 dir, vec3 sun, float jitter, float beat, 
 			}
 			continue;
 		}
-		Matter m = cytosol(q, d, sun, beat, drift_rot, coil_dir, near_coil);
+		Matter m = cytosol(q, d, sun, beat, drift_scale, near_coil);
 		float held = exp(-m.sigma * stride);
 		sum += m.color * (clear * (1.0 - held));
 		clear *= held;
@@ -587,19 +575,19 @@ void fragment() {
 	bool hit = false;
 	int zero = min(int(TIME), 0);
 
-	for (int i = zero; i < 28 && t < far; i++) {
+	for (int i = zero; i < 24 && t < far; i++) {
 		float d = map_d(local_eye + dir * t, near);
-		float hit_eps = max(pixel * t, 0.0030);
+		float hit_eps = max(pixel * t, 0.0040);
 		float cone_ratio = d / hit_eps;
 		if (cone_ratio < closest) {
 			closest = cone_ratio;
 			closest_t = t;
 		}
-		if (cone_ratio < 0.70) {
+		if (cone_ratio < 0.75) {
 			hit = true;
 			break;
 		}
-		t += max(d * (d > 0.03 ? 1.10 : 1.00), hit_eps * 0.85);
+		t += max(d * (d > 0.025 ? 1.14 : 1.02), hit_eps * 0.90);
 	}
 	hit = hit || t < far;
 	if (!hit && closest > 1.4) {
@@ -615,12 +603,47 @@ void fragment() {
 	}
 	vec3 q = relax(p);
 	vec3 sun = local_sun;
+	int local_mask = 0;
+	for (int left = near; left > 0; left &= left - 1) {
+		int slot = findLSB(left);
+		if (slot < ARM_BITS) {
+			vec4 ball = organ_ball[slot];
+			float rr = ball.z + 0.14;
+			vec3 dp = p - vec3(ball.x, 0.0, ball.y);
+			if (dot(dp, dp) < rr * rr) {
+				local_mask |= 1 << slot;
+			}
+		} else {
+			vec3 ab = arm_ball[slot - ARM_BITS];
+			float rr = ab.z + 0.14;
+			vec3 dp = p - vec3(ab.x, 0.0, ab.y);
+			if (dot(dp, dp) < rr * rr) {
+				local_mask |= 1 << slot;
+			}
+		}
+	}
 	vec2 lit_span = vec2(0.0);
 	int around = within_reach(p, sun, SHADOW_REACH, lit_span);
-	Skin s = map(p, around);
-
+	float hull_d = hull(q);
+	Skin s;
+	float body_d;
+	if (local_mask == 0 && !solo) {
+		s = Skin(hull_d, 0.0, 1.0, 0.0, 0.0, 0.0);
+		body_d = hull_d;
+	} else {
+		s = solo ? Skin(1e2, 0.0, 0.0, 0.0, 0.0, 0.0) : torso(q, hull_d);
+		float limb_d = 1e3;
+		if (local_mask >> ARM_BITS > 0) {
+			limb_d = limbs(p, local_mask);
+			s = fuse(s, Skin(limb_d * 0.85, 0.0, 1.0, 0.0, 0.0, 0.0), 0.24);
+		}
+		for (int left = local_mask & ((1 << ARM_BITS) - 1); left > 0; left &= left - 1) {
+			int i = findLSB(left);
+			s = fuse(s, organ(i, q, hull_d), abs(organ_what[i].x - 6.5) < 1.0 ? 0.025 : 0.09);
+		}
+		body_d = local_mask >> ARM_BITS > 0 ? smin(hull_d, limb_d, 0.20) : hull_d;
+	}
 	float total = s.shell + s.flesh + s.bone + s.sac + 1e-4;
-	float body_d = vessel(p, q, near | around);
 	float film = solo && arms == 0 ? 0.0 : clamp(s.flesh / total, 0.0, 1.0) * (1.0 - smoothstep(0.035, 0.085, body_d));
 	bool pure_film = film > 0.99;
 
@@ -638,26 +661,28 @@ void fragment() {
 	float eps = max(0.0035, pixel * t * 0.8);
 	vec3 n = vec3(0.0, 1e-5, 0.0);
 	float occlusion = 0.0;
-	float weight = 0.5;
 	float shadow = 1.0;
-	float walk = 0.04;
-	int probe_end = shaded ? 13 : (need_ao ? 7 : 4);
+	float walk = 0.05;
+	int probe_end = shaded ? 10 : (need_ao ? 6 : 4);
+	int ao_mask = local_mask | around;
 
 	for (int step = zero; step < probe_end; step++) {
 		vec3 probe_p;
 		vec3 k = vec3(0.0);
 		float h = 0.0;
+		int mask = local_mask;
 		if (step < 4) {
 			k = 2.0 * vec3(float(((step + 3) >> 1) & 1), float((step >> 1) & 1), float(step & 1)) - 1.0;
 			probe_p = p + k * eps;
-		} else if (step < 7) {
-			int ai = step - 3;
-			h = 0.018 * float(ai * ai) + 0.012;
+		} else if (step < 6) {
+			h = step == 4 ? 0.04 : 0.14;
 			probe_p = p + n * h;
+			mask = ao_mask;
 		} else {
 			probe_p = p + n * 0.012 + sun * walk;
+			mask = around;
 		}
-		float pd = map_d(probe_p, around);
+		float pd = map_d(probe_p, mask);
 		if (step < 4) {
 			n += k * pd;
 			if (step == 3) {
@@ -667,19 +692,18 @@ void fragment() {
 					shadow = smoothstep(-0.10, 0.25, ndl);
 				} else if (ndl <= -0.05) {
 					shadow = 0.0;
-					probe_end = need_ao ? 7 : 4;
+					probe_end = need_ao ? 6 : 4;
 				}
 				if (!need_ao && probe_end > 4) {
-					step = 6;
+					step = 5;
 				}
 			}
-		} else if (step < 7) {
-			occlusion += (h - pd) / h * weight;
-			weight *= 0.72;
+		} else if (step < 6) {
+			occlusion += (h - pd) / h * (step == 4 ? 0.55 : 0.45);
 		} else {
 			shadow = min(shadow, 9.0 * pd / walk);
-			walk += clamp(pd, 0.05, 0.24);
-			if (shadow < 0.02) {
+			walk += clamp(pd, 0.07, 0.30);
+			if (shadow < 0.04) {
 				break;
 			}
 		}
@@ -830,7 +854,7 @@ void fragment() {
 		}
 	}
 	if (hurt > 0.0) {
-		color += vec3(1.0, 0.30, 0.16) * hurt * (0.12 + 0.6 * pow(edge, 2.0));
+		color += vec3(1.0, 0.30, 0.16) * hurt * (0.12 + 0.6 * edge * edge);
 	}
 	if (has_heat) {
 		color += incandescence(q, edge);

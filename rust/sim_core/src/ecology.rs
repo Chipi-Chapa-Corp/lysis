@@ -1,4 +1,4 @@
-use crate::morsel::{self, Meeting, Morsel};
+use crate::morsel::{Meeting, Morsel};
 use crate::types::*;
 use crate::world::*;
 
@@ -13,6 +13,9 @@ const ROT_ONSET_TTL: f32 = 44.0;
 const ROT_SECONDS: f32 = 4.5;
 const ROTTEN_MEAT: f32 = 4.0;
 const REMEDY_DNA: f32 = 2.0;
+const JOSTLE_RESTITUTION: f32 = 0.35;
+const JOSTLE_BUCKETS: usize = 512;
+const MAX_MOUTHS: usize = MAX_ORGANS + 1;
 
 enum Meal {
     Protein(f32),
@@ -20,13 +23,130 @@ enum Meal {
     Poison { wound: f32 },
 }
 
+#[derive(Clone, Copy)]
 struct Hunter {
     index: usize,
     peer: i32,
     pos: Vec2,
+    com: Vec2,
     y: f32,
     gape: f32,
-    mouths: Vec<f32>,
+    interact_r: f32,
+    mouth_count: usize,
+    mouths: [f32; MAX_MOUTHS],
+}
+
+impl Hunter {
+    #[inline]
+    fn mouths(&self) -> &[f32] {
+        &self.mouths[..self.mouth_count]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlockProxy {
+    prim_idx: usize,
+    pos: Vec2,
+    vel: Vec2,
+    y: f32,
+    radius: f32,
+    species: PrimitiveSpecies,
+}
+
+const FLOCK_BUCKETS: usize = 512;
+
+struct EcoScratch {
+    active_prim: Vec<usize>,
+    free_prey: Vec<usize>,
+    free_food: Vec<usize>,
+    morsels: Vec<Morsel>,
+    heights: Vec<f32>,
+    moved: Vec<bool>,
+    jostle_heads: [i32; JOSTLE_BUCKETS],
+    jostle_dirty: Vec<u16>,
+    jostle_next: Vec<i32>,
+    flock_proxies: Vec<FlockProxy>,
+    flock_heads: [i32; FLOCK_BUCKETS],
+    flock_dirty: Vec<u16>,
+    flock_next: Vec<i32>,
+    hunters: Vec<Hunter>,
+    rotten: Vec<(Vec2, f32, Vec2)>,
+}
+
+impl EcoScratch {
+    fn new() -> Self {
+        Self {
+            active_prim: Vec::with_capacity(128),
+            free_prey: Vec::with_capacity(128),
+            free_food: Vec::with_capacity(64),
+            morsels: Vec::with_capacity(192),
+            heights: Vec::with_capacity(192),
+            moved: Vec::with_capacity(192),
+            jostle_heads: [-1; JOSTLE_BUCKETS],
+            jostle_dirty: Vec::with_capacity(192),
+            jostle_next: Vec::with_capacity(192),
+            flock_proxies: Vec::with_capacity(128),
+            flock_heads: [-1; FLOCK_BUCKETS],
+            flock_dirty: Vec::with_capacity(128),
+            flock_next: Vec::with_capacity(128),
+            hunters: Vec::with_capacity(8),
+            rotten: Vec::new(),
+        }
+    }
+}
+
+std::thread_local! {
+    static ECO_SCRATCH: core::cell::RefCell<EcoScratch> = core::cell::RefCell::new(EcoScratch::new());
+}
+
+#[inline]
+fn jostle_bucket(cx: i32, cy: i32) -> usize {
+    (cx.wrapping_mul(73856093).wrapping_add(cy.wrapping_mul(19349663)) as usize) & (JOSTLE_BUCKETS - 1)
+}
+
+#[inline]
+fn fast_sin_cos(x: f32) -> (f32, f32) {
+    const INV_TAU: f32 = 1.0 / core::f32::consts::TAU;
+    let k = (x * INV_TAU).round();
+    let mut r = x - k * core::f32::consts::TAU;
+    let mut cos_sign = 1.0_f32;
+    if r > core::f32::consts::FRAC_PI_2 {
+        r = core::f32::consts::PI - r;
+        cos_sign = -1.0;
+    } else if r < -core::f32::consts::FRAC_PI_2 {
+        r = -core::f32::consts::PI - r;
+        cos_sign = -1.0;
+    }
+    let r2 = r * r;
+    let s = r * (1.0 + r2 * (-0.16666667 + r2 * (0.008333331 - 0.000198409 * r2)));
+    let c = cos_sign * (1.0 + r2 * (-0.5 + r2 * (0.041666664 - 0.0013888397 * r2)));
+    (s, c)
+}
+
+#[inline]
+fn fast_from_angle(a: f32) -> Vec2 {
+    let (s, c) = fast_sin_cos(a);
+    Vec2::new(c, s)
+}
+
+#[inline]
+fn fast_atan2(y: f32, x: f32) -> f32 {
+    let ax = x.abs();
+    let ay = y.abs();
+    let denom = ax.max(ay);
+    if denom == 0.0 {
+        return 0.0;
+    }
+    let z = ax.min(ay) / denom;
+    let z2 = z * z;
+    let mut r = z * (0.99997726 + z2 * (-0.33262347 + z2 * (0.19354346 + z2 * (-0.11643287 + z2 * (0.05265332 - 0.01172120 * z2)))));
+    if ay > ax {
+        r = core::f32::consts::FRAC_PI_2 - r;
+    }
+    if x < 0.0 {
+        r = core::f32::consts::PI - r;
+    }
+    r.copysign(y)
 }
 
 impl PrimitiveSpecies {
@@ -106,6 +226,7 @@ impl PrimitiveSpecies {
 }
 
 impl Primitive {
+    #[inline]
     fn morsel(&self) -> Morsel {
         let radius = self.radius * self.species.plumpness();
         Morsel { pos: self.pos, vel: self.vel, radius, mass: radius * radius * 0.45, slips_past_blades: false }
@@ -113,6 +234,7 @@ impl Primitive {
 }
 
 impl Pickup {
+    #[inline]
     pub(crate) fn size(&self) -> f32 {
         match self.kind {
             PickupKind::Biomass => 0.26 + 0.012 * self.value.min(20.0),
@@ -130,17 +252,14 @@ impl Pickup {
         }
     }
 
+    #[inline]
     fn morsel(&self) -> Morsel {
         Morsel { pos: self.pos, vel: self.vel, radius: self.size() * 0.75, mass: 0.08, slips_past_blades: true }
     }
 }
 
 impl PlayerCell {
-    fn mouths(&self) -> Vec<f32> {
-        let jaws = self.organs.iter().filter(|o| o.kind == OrganKind::Mandible).map(|o| o.angle_offset);
-        core::iter::once(0.0).chain(jaws).collect()
-    }
-
+    #[inline]
     pub(crate) fn follow_body(&mut self) {
         self.vel = self.body.vel;
         self.ang_vel = self.body.spin;
@@ -148,20 +267,41 @@ impl PlayerCell {
 }
 
 impl WorldSim {
-    fn hunters(&self) -> Vec<Hunter> {
-        self.turns()
-            .into_iter()
-            .map(|index| (index, &self.players[index]))
-            .filter(|(_, p)| p.alive)
-            .map(|(index, p)| Hunter {
+    fn fill_hunters(&self, out: &mut Vec<Hunter>) {
+        out.clear();
+        let n = self.players.len();
+        let rev = self.tick % 2 == 1;
+        for step in 0..n {
+            let index = if rev { n - 1 - step } else { step };
+            let p = &self.players[index];
+            if !p.alive {
+                continue;
+            }
+            let mut mouths = [0.0_f32; MAX_MOUTHS];
+            mouths[0] = 0.0;
+            let mut mouth_count = 1;
+            for o in &p.organs {
+                if o.kind == OrganKind::Mandible && mouth_count < MAX_MOUTHS {
+                    mouths[mouth_count] = o.angle_offset;
+                    mouth_count += 1;
+                }
+            }
+            let com = p.body.com;
+            let reach = p.body.reach();
+            let tail_r = if p.body.tails.is_empty() { 0.0 } else { (1.4 * p.body.stretch.max(1.0) + 6.27) * p.body.scale };
+            let interact_r = (reach + 1.9 * p.body.scale).max(tail_r) + 0.35;
+            out.push(Hunter {
                 index,
                 peer: p.peer_id,
                 pos: p.pos,
+                com,
                 y: p.y,
                 gape: p.gape(),
-                mouths: p.mouths(),
-            })
-            .collect()
+                interact_r,
+                mouth_count,
+                mouths,
+            });
+        }
     }
 
     fn swallow(&self, captor: i32, digest: f32, pos: &mut Vec2, y: &mut f32, vel: &mut Vec2, dt: f32) -> bool {
@@ -194,65 +334,97 @@ impl WorldSim {
     }
 
     pub(crate) fn step_primitives(&mut self, dt: f32) {
-        self.jostle_morsels();
-        self.spatial.clear(self.primitives.len());
-        for (i, m) in self.primitives.iter().enumerate() {
-            if m.active && m.captor == 0 {
-                self.spatial.insert(i, m.pos);
-            }
-        }
-        let hunters = self.hunters();
+        ECO_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.jostle_and_index(&mut scratch);
+            self.fill_hunters(&mut scratch.hunters);
 
-        for i in 0..self.primitives.len() {
-            if !self.primitives[i].active {
-                continue;
-            }
-            let mut m = self.primitives[i].clone();
-            if m.captor != 0 {
-                if self.swallow(m.captor, m.digest, &mut m.pos, &mut m.y, &mut m.vel, dt) {
-                    m.digest += dt / DIGEST_SECONDS;
-                    m.active = m.digest < 1.0;
+            let arena_r = self.arena_radius;
+            let arena_r2 = arena_r * arena_r;
+            let warn_r = (arena_r - 3.0).max(0.0);
+            let warn_r2 = warn_r * warn_r;
+            let depth_alpha = (dt * 1.2).min(1.0);
+            let inv_digest = dt / DIGEST_SECONDS;
+
+            let active_len = scratch.active_prim.len();
+            let hunters_len = scratch.hunters.len();
+
+            for a in 0..active_len {
+                let i = scratch.active_prim[a];
+                let mut m = self.primitives[i].clone();
+                if m.captor != 0 {
+                    if self.swallow(m.captor, m.digest, &mut m.pos, &mut m.y, &mut m.vel, dt) {
+                        m.digest += inv_digest;
+                        m.active = m.digest < 1.0;
+                    } else {
+                        m.captor = 0;
+                        m.digest = 0.0;
+                    }
+                    self.primitives[i] = m;
+                    continue;
+                }
+
+                let species = m.species;
+                let mut steer = flock_cached(&scratch, i, &m);
+                if species != PrimitiveSpecies::Photocyte {
+                    steer += instinct(&m, &scratch.hunters[..hunters_len]);
+                }
+                m.stun = (m.stun - dt).max(0.0);
+                m.chewed = (m.chewed - dt).max(0.0);
+                let top = species.top_speed();
+                m.phase += dt * (2.5 + top * 0.45);
+                steer += fast_from_angle(m.phase * 0.35 + i as f32) * 1.5;
+                let pos_sq = m.pos.len_sq();
+                if pos_sq > warn_r2 {
+                    steer += m.pos * (-12.0 / pos_sq.sqrt());
+                }
+
+                let push = species.acceleration();
+                let effort = if m.stun > 0.0 { 0.0 } else { 1.0 };
+                let want = steer.clamp_len(push);
+                let thrust = if species == PrimitiveSpecies::Photocyte {
+                    want
                 } else {
-                    m.captor = 0;
-                    m.digest = 0.0;
+                    let nose = fast_from_angle(m.heading);
+                    nose * want.dot(nose).max(want.len() * 0.12)
+                };
+                let slip = m.vel - self.fluid.sample(m.pos);
+                m.vel += (thrust * effort - slip * (push / top)) * dt;
+                let next_pos = m.pos + m.vel * dt;
+                m.pos = if next_pos.len_sq() > arena_r2 { next_pos.clamp_len(arena_r) } else { next_pos };
+
+                let turn_rate = species.turn_rate();
+                if turn_rate != 0.0 {
+                    let heading_error = wrap_angle(fast_atan2(want.y, want.x) - m.heading);
+                    m.spin += (heading_error * turn_rate * effort - m.spin * 9.0) * dt;
+                    m.heading = wrap_angle(m.heading + m.spin * dt);
+                } else if m.spin != 0.0 {
+                    m.spin += -m.spin * 9.0 * dt;
+                    m.heading = wrap_angle(m.heading + m.spin * dt);
+                }
+
+                let target_y = m.target_depth.y_height();
+                if m.y != target_y {
+                    m.y += (target_y - m.y) * depth_alpha;
+                }
+
+                let depth = m.y;
+                let m_r = m.radius;
+                for h_idx in 0..hunters_len {
+                    let h = &scratch.hunters[h_idx];
+                    let lim = h.interact_r + m_r;
+                    if (m.pos - h.com).len_sq() >= lim * lim || (h.y - depth).abs() >= 4.2 {
+                        continue;
+                    }
+                    let hunter = *h;
+                    self.encounter(&hunter, &mut m, dt);
+                    if m.captor != 0 || !m.active {
+                        break;
+                    }
                 }
                 self.primitives[i] = m;
-                continue;
             }
-
-            let mut steer = self.flock(i) + instinct(&m, &hunters);
-            m.stun = (m.stun - dt).max(0.0);
-            m.chewed = (m.chewed - dt).max(0.0);
-            m.phase += dt * (2.5 + m.species.top_speed() * 0.45);
-            steer += Vec2::from_angle(m.phase * 0.35 + i as f32) * 1.5;
-            if m.pos.len() > self.arena_radius - 3.0 {
-                steer += -m.pos.normalized() * 12.0;
-            }
-
-            let (push, top) = (m.species.acceleration(), m.species.top_speed());
-            let effort = if m.stun > 0.0 { 0.0 } else { 1.0 };
-            let want = steer.clamp_len(push);
-            let nose = Vec2::from_angle(m.heading);
-            let thrust = if m.species == PrimitiveSpecies::Photocyte { want } else { nose * want.dot(nose).max(want.len() * 0.12) };
-            let slip = m.vel - self.fluid.sample(m.pos);
-            m.vel += (thrust * effort - slip * (push / top)) * dt;
-            m.pos = (m.pos + m.vel * dt).clamp_len(self.arena_radius);
-
-            let heading_error = wrap_angle(want.angle() - m.heading);
-            m.spin += (heading_error * m.species.turn_rate() * effort - m.spin * 9.0) * dt;
-            m.heading = wrap_angle(m.heading + m.spin * dt);
-
-            m.y += (m.target_depth.y_height() - m.y) * (dt * 1.2).min(1.0);
-
-            let depth = m.y;
-            for h in hunters.iter().filter(|h| (h.y - depth).abs() < 4.2) {
-                self.encounter(h, &mut m, dt);
-                if m.captor != 0 || !m.active {
-                    break;
-                }
-            }
-            self.primitives[i] = m;
-        }
+        });
 
         if self.wilds_enabled && self.tick % 20 == 0 {
             self.replenish();
@@ -262,7 +434,7 @@ impl WorldSim {
     fn encounter(&mut self, h: &Hunter, m: &mut Primitive, dt: f32) {
         let hostile = m.species == PrimitiveSpecies::PlayerClone && m.owner_peer != h.peer || m.species == PrimitiveSpecies::Parasite;
         let kin = m.species == PrimitiveSpecies::PlayerClone && !hostile;
-        let mouths: &[f32] = if kin { &[] } else { &h.mouths };
+        let mouths: &[f32] = if kin { &[] } else { h.mouths() };
         let mut morsel = m.morsel();
         let p = &mut self.players[h.index];
         if morsel.radius <= h.gape {
@@ -340,67 +512,169 @@ impl WorldSim {
         self.spawn_pickup(PickupKind::Flesh, OrganKind::Flagellum, pos, y, vel, value)
     }
 
-    fn jostle_morsels(&mut self) {
-        let free_prey: Vec<usize> = (0..self.primitives.len()).filter(|&i| self.primitives[i].active && self.primitives[i].captor == 0).collect();
-        let free_food: Vec<usize> = (0..self.pickups.len()).filter(|&i| self.pickups[i].captor == 0).collect();
-        let mut morsels: Vec<Morsel> = free_prey
-            .iter()
-            .map(|&i| self.primitives[i].morsel())
-            .chain(free_food.iter().map(|&i| self.pickups[i].morsel()))
-            .collect();
-        let heights: Vec<f32> =
-            free_prey.iter().map(|&i| self.primitives[i].y).chain(free_food.iter().map(|&i| self.pickups[i].y)).collect();
-        morsel::jostle(&mut morsels.iter_mut().collect::<Vec<_>>(), &heights);
-        for (&i, m) in free_prey.iter().zip(&morsels) {
-            (self.primitives[i].pos, self.primitives[i].vel) = (m.pos, m.vel);
+    fn jostle_and_index(&mut self, s: &mut EcoScratch) {
+        s.active_prim.clear();
+        s.free_prey.clear();
+        s.free_food.clear();
+        s.morsels.clear();
+        s.heights.clear();
+
+        let mut max_r = 0.0_f32;
+        for (i, m) in self.primitives.iter().enumerate() {
+            if m.active {
+                s.active_prim.push(i);
+                if m.captor == 0 {
+                    let ms = m.morsel();
+                    max_r = max_r.max(ms.radius);
+                    s.free_prey.push(i);
+                    s.morsels.push(ms);
+                    s.heights.push(m.y);
+                }
+            }
         }
-        for (&i, m) in free_food.iter().zip(&morsels[free_prey.len()..]) {
-            (self.pickups[i].pos, self.pickups[i].vel) = (m.pos, m.vel);
+        for (i, k) in self.pickups.iter().enumerate() {
+            if k.captor == 0 {
+                let ms = k.morsel();
+                max_r = max_r.max(ms.radius);
+                s.free_food.push(i);
+                s.morsels.push(ms);
+                s.heights.push(k.y);
+            }
+        }
+
+        let total = s.morsels.len();
+        if total > 1 {
+            let inv_cell = 1.0 / (max_r * 4.0).max(3.6);
+            for &b in &s.jostle_dirty {
+                s.jostle_heads[b as usize] = -1;
+            }
+            s.jostle_dirty.clear();
+            if s.jostle_next.len() < total {
+                s.jostle_next.resize(total, -1);
+            }
+            s.moved.clear();
+            s.moved.resize(total, false);
+
+            for idx in 0..total {
+                let b_pos = s.morsels[idx].pos;
+                let b_y = s.heights[idx];
+                let fx = b_pos.x * inv_cell;
+                let fy = b_pos.y * inv_cell;
+                let cx = fx.floor() as i32;
+                let cy = fy.floor() as i32;
+                let ox = if fx - cx as f32 >= 0.5 { 1 } else { -1 };
+                let oy = if fy - cy as f32 >= 0.5 { 1 } else { -1 };
+                for dy in [0, oy] {
+                    for dx in [0, ox] {
+                        let bucket = jostle_bucket(cx + dx, cy + dy);
+                        let mut cur = s.jostle_heads[bucket];
+                        while cur >= 0 {
+                            let j = cur as usize;
+                            cur = s.jostle_next[j];
+                            let (left, right) = s.morsels.split_at_mut(idx);
+                            let a = &mut left[j];
+                            let b = &mut right[0];
+                            let limit = a.radius + b.radius;
+                            if (s.heights[j] - b_y).abs() > limit {
+                                continue;
+                            }
+                            let gap = b.pos - a.pos;
+                            let d2 = gap.len_sq();
+                            if d2 >= limit * limit || d2 < 1e-8 {
+                                continue;
+                            }
+                            let distance = d2.sqrt();
+                            let normal = gap * (1.0 / distance);
+                            let inv_total = 1.0 / (a.mass + b.mass);
+                            let closing = (a.vel - b.vel).dot(normal).max(0.0);
+                            let impulse = closing * (1.0 + JOSTLE_RESTITUTION) * a.mass * b.mass * inv_total;
+                            a.vel += normal * (-impulse / a.mass);
+                            b.vel += normal * (impulse / b.mass);
+                            let overlap = (limit - distance) * inv_total;
+                            a.pos += normal * (-overlap * b.mass);
+                            b.pos += normal * (overlap * a.mass);
+                            s.moved[j] = true;
+                            s.moved[idx] = true;
+                        }
+                    }
+                }
+                let bucket = jostle_bucket(cx, cy);
+                if s.jostle_heads[bucket] < 0 {
+                    s.jostle_dirty.push(bucket as u16);
+                }
+                s.jostle_next[idx] = s.jostle_heads[bucket];
+                s.jostle_heads[bucket] = idx as i32;
+            }
+
+            let prey_len = s.free_prey.len();
+            for (k, &i) in s.free_prey.iter().enumerate() {
+                if s.moved[k] {
+                    let m = s.morsels[k];
+                    (self.primitives[i].pos, self.primitives[i].vel) = (m.pos, m.vel);
+                }
+            }
+            for (k, &i) in s.free_food.iter().enumerate() {
+                let idx = prey_len + k;
+                if s.moved[idx] {
+                    let m = s.morsels[idx];
+                    (self.pickups[i].pos, self.pickups[i].vel) = (m.pos, m.vel);
+                }
+            }
+        }
+
+        for &b in &s.flock_dirty {
+            s.flock_heads[b as usize] = -1;
+        }
+        s.flock_dirty.clear();
+        s.flock_proxies.clear();
+        let prey_len = s.free_prey.len();
+        if s.flock_next.len() < prey_len {
+            s.flock_next.resize(prey_len, -1);
+        }
+        for (p_idx, &i) in s.free_prey.iter().enumerate() {
+            let m = &self.primitives[i];
+            s.flock_proxies.push(FlockProxy {
+                prim_idx: i,
+                pos: m.pos,
+                vel: m.vel,
+                y: m.y,
+                radius: m.radius,
+                species: m.species,
+            });
+            let cx = (m.pos.x * 0.0625).floor() as i32;
+            let cy = (m.pos.y * 0.0625).floor() as i32;
+            let b = jostle_bucket(cx, cy);
+            if s.flock_heads[b] < 0 {
+                s.flock_dirty.push(b as u16);
+            }
+            s.flock_next[p_idx] = s.flock_heads[b];
+            s.flock_heads[b] = p_idx as i32;
         }
     }
 
     pub(crate) fn clear_morsels_from(&mut self, player: usize) {
         let p = &mut self.players[player];
+        let com = p.body.com;
+        let base_r = p.body.reach() + 2.0;
         let near = |y: f32| (y - p.y).abs() < 4.2;
         for m in self.primitives.iter_mut().filter(|m| m.active && m.captor == 0 && near(m.y)) {
+            let lim = base_r + m.radius;
+            if (m.pos - com).len_sq() > lim * lim {
+                continue;
+            }
             let mut morsel = m.morsel();
             p.body.meet(&mut morsel, &[]);
             m.pos = morsel.pos;
         }
         for k in self.pickups.iter_mut().filter(|k| k.captor == 0 && near(k.y)) {
+            let lim = base_r + 1.0;
+            if (k.pos - com).len_sq() > lim * lim {
+                continue;
+            }
             let mut morsel = k.morsel();
             p.body.meet(&mut morsel, &[]);
             k.pos = morsel.pos;
         }
-    }
-
-    fn flock(&self, i: usize) -> Vec2 {
-        let me = &self.primitives[i];
-        let (mut apart, mut heading, mut center, mut kin) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, 0);
-        self.spatial.query(me.pos, 7.5, |j| {
-            let o = &self.primitives[j];
-            if i == j || kin >= 12 || !o.active || (o.y - me.y).abs() > 4.5 {
-                return;
-            }
-            let away = me.pos - o.pos;
-            let dist = away.len();
-            if dist > 7.5 || dist < 0.01 {
-                return;
-            }
-            let personal = (me.radius + o.radius) * 1.35;
-            if dist < personal {
-                apart += away * ((personal - dist) * 14.0 / dist);
-            }
-            if o.species == me.species {
-                heading += o.vel;
-                center += o.pos;
-                kin += 1;
-            }
-        });
-        if kin == 0 || me.species == PrimitiveSpecies::Photocyte {
-            return apart;
-        }
-        apart + heading.normalized() * 3.2 + (center * (1.0 / kin as f32) - me.pos).normalized() * 2.2
     }
 
     fn replenish(&mut self) {
@@ -430,7 +704,7 @@ impl WorldSim {
             let a = self.rng.range(0.0, core::f32::consts::TAU);
             let d = self.rng.range(8.0, (self.arena_radius - 5.0).max(12.0));
             spot = Vec2::from_angle(a) * d;
-            if self.players.iter().all(|p| p.is_ai || (p.pos - spot).len() > 20.0) {
+            if self.players.iter().all(|p| p.is_ai || (p.pos - spot).len_sq() > 400.0) {
                 break;
             }
         }
@@ -438,49 +712,80 @@ impl WorldSim {
     }
 
     pub(crate) fn step_pickups(&mut self, dt: f32) {
-        let hunters = self.hunters();
-        for i in 0..self.pickups.len() {
-            let mut k = self.pickups[i].clone();
-            if k.captor != 0 {
-                if self.swallow(k.captor, k.digest, &mut k.pos, &mut k.y, &mut k.vel, dt) {
-                    k.digest += dt / DIGEST_SECONDS;
-                    k.active = k.digest < 1.0;
-                } else {
-                    k.captor = 0;
-                    k.digest = 0.0;
+        if self.pickups.is_empty() {
+            return;
+        }
+        ECO_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.fill_hunters(&mut scratch.hunters);
+            let hunters_len = scratch.hunters.len();
+            let fluid_follow = 1.0 - (-1.5 * dt).exp();
+            let inv_digest = dt / DIGEST_SECONDS;
+            let arena_r = self.arena_radius;
+            let arena_r2 = arena_r * arena_r;
+            let mut any_dead = false;
+            scratch.rotten.clear();
+
+            for i in 0..self.pickups.len() {
+                let mut k = self.pickups[i].clone();
+                if k.captor != 0 {
+                    if self.swallow(k.captor, k.digest, &mut k.pos, &mut k.y, &mut k.vel, dt) {
+                        k.digest += inv_digest;
+                        k.active = k.digest < 1.0;
+                    } else {
+                        k.captor = 0;
+                        k.digest = 0.0;
+                    }
+                    if !k.active {
+                        any_dead = true;
+                    }
+                    self.pickups[i] = k;
+                    continue;
+                }
+                k.ttl -= dt;
+                let rots = k.kind == PickupKind::TornOrgan;
+                if rots && k.ttl <= ROT_ONSET_TTL {
+                    k.ttl = k.ttl.min(ROT_SECONDS);
+                }
+                k.active = k.ttl > 0.0;
+                if !k.active {
+                    any_dead = true;
+                    if rots {
+                        scratch.rotten.push((k.pos, k.y, k.vel));
+                    }
+                }
+                k.vel += (self.fluid.sample(k.pos) - k.vel) * fluid_follow;
+                let next_pos = k.pos + k.vel * dt;
+                k.pos = if next_pos.len_sq() > arena_r2 { next_pos.clamp_len(arena_r) } else { next_pos };
+                let (at, depth) = (k.pos, k.y);
+                let kr = k.size() * 0.75;
+                for h_idx in 0..hunters_len {
+                    let h = &scratch.hunters[h_idx];
+                    let lim = h.interact_r + kr;
+                    if (h.com - at).len_sq() >= lim * lim || (h.y - depth).abs() >= 4.2 {
+                        continue;
+                    }
+                    let mouths: &[f32] = if rots { &[] } else { h.mouths() };
+                    let mut morsel = k.morsel();
+                    let p = &mut self.players[h.index];
+                    p.body.inhale(&mut morsel, mouths, dt);
+                    let meeting = p.body.meet(&mut morsel, mouths);
+                    p.follow_body();
+                    (k.pos, k.vel) = (morsel.pos, morsel.vel);
+                    if meeting == Meeting::Mouthed {
+                        self.devour(h.peer, &mut k);
+                        break;
+                    }
                 }
                 self.pickups[i] = k;
-                continue;
             }
-            k.ttl -= dt;
-            let rots = k.kind == PickupKind::TornOrgan;
-            if rots && k.ttl <= ROT_ONSET_TTL {
-                k.ttl = k.ttl.min(ROT_SECONDS);
-            }
-            k.active = k.ttl > 0.0;
-            k.vel += (self.fluid.sample(k.pos) - k.vel) * (1.0 - (-1.5 * dt).exp());
-            k.pos = (k.pos + k.vel * dt).clamp_len(self.arena_radius);
-            let (at, depth) = (k.pos, k.y);
-            for h in hunters.iter().filter(|h| (h.y - depth).abs() < 4.2 && (h.pos - at).len_sq() < 200.0) {
-                let mouths: &[f32] = if rots { &[] } else { &h.mouths };
-                let mut morsel = k.morsel();
-                let p = &mut self.players[h.index];
-                p.body.inhale(&mut morsel, mouths, dt);
-                let meeting = p.body.meet(&mut morsel, mouths);
-                p.follow_body();
-                (k.pos, k.vel) = (morsel.pos, morsel.vel);
-                if meeting == Meeting::Mouthed {
-                    self.devour(h.peer, &mut k);
-                    break;
+            if any_dead {
+                self.pickups.retain(|k| k.active);
+                for &(pos, y, vel) in &scratch.rotten {
+                    self.spawn_flesh(pos, y, vel, ROTTEN_MEAT);
                 }
             }
-            self.pickups[i] = k;
-        }
-        let rotten: Vec<Pickup> = self.pickups.extract_if(.., |k| !k.active && k.kind == PickupKind::TornOrgan).collect();
-        self.pickups.retain(|k| k.active);
-        for k in rotten {
-            self.spawn_flesh(k.pos, k.y, k.vel, ROTTEN_MEAT);
-        }
+        });
     }
 
     pub(crate) fn devour(&mut self, peer: i32, k: &mut Pickup) {
@@ -491,11 +796,59 @@ impl WorldSim {
     }
 }
 
+fn flock_cached(s: &EcoScratch, i: usize, me: &Primitive) -> Vec2 {
+    let is_photo = me.species == PrimitiveSpecies::Photocyte;
+    let (mut apart, mut heading, mut center, mut kin) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, 0);
+    let fx = me.pos.x * 0.0625;
+    let fy = me.pos.y * 0.0625;
+    let cx0 = fx.floor() as i32;
+    let cy0 = fy.floor() as i32;
+    let ox = if fx - cx0 as f32 >= 0.5 { 1 } else { -1 };
+    let oy = if fy - cy0 as f32 >= 0.5 { 1 } else { -1 };
+    for dy in [0, oy] {
+        for dx in [0, ox] {
+            let b = jostle_bucket(cx0 + dx, cy0 + dy);
+            let mut cur = s.flock_heads[b];
+            while cur >= 0 {
+                let p_idx = cur as usize;
+                cur = s.flock_next[p_idx];
+                let o = s.flock_proxies[p_idx];
+                if o.prim_idx == i {
+                    continue;
+                }
+                let away = me.pos - o.pos;
+                let d2 = away.len_sq();
+                if d2 > 56.25 || d2 < 1e-4 || (o.y - me.y).abs() > 4.5 {
+                    continue;
+                }
+                let personal = (me.radius + o.radius) * 1.35;
+                if d2 < personal * personal {
+                    let dist = d2.sqrt();
+                    apart += away * ((personal - dist) * 14.0 / dist);
+                }
+                if !is_photo && o.species == me.species && kin < 12 {
+                    heading += o.vel;
+                    center += o.pos;
+                    kin += 1;
+                }
+            }
+        }
+    }
+    if kin == 0 || is_photo {
+        return apart;
+    }
+    apart + heading.normalized() * 3.2 + (center * (1.0 / kin as f32) - me.pos).normalized() * 2.2
+}
+
 fn instinct(m: &Primitive, hunters: &[Hunter]) -> Vec2 {
     let mut steer = Vec2::ZERO;
     for h in hunters {
+        if (h.y - m.y).abs() > 4.2 {
+            continue;
+        }
         let away = m.pos - h.pos;
-        if (h.y - m.y).abs() > 4.2 || away.len_sq() > 180.0 {
+        let d2 = away.len_sq();
+        if d2 > 180.0 || d2 < 1e-12 {
             continue;
         }
         let owned = m.species == PrimitiveSpecies::PlayerClone && m.owner_peer == h.peer;
@@ -505,10 +858,12 @@ fn instinct(m: &Primitive, hunters: &[Hunter]) -> Vec2 {
             PrimitiveSpecies::Scavenger => 1.4,
             PrimitiveSpecies::Parasite => -7.0,
             PrimitiveSpecies::PlayerClone if !owned => -9.5,
-            PrimitiveSpecies::PlayerClone if away.len_sq() > 45.0 => -5.5,
+            PrimitiveSpecies::PlayerClone if d2 > 45.0 => -5.5,
             PrimitiveSpecies::PlayerClone => 0.0,
         };
-        steer += away.normalized() * urge;
+        if urge != 0.0 {
+            steer += away * (urge / d2.sqrt());
+        }
     }
     steer
 }
