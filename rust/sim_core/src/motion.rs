@@ -2,7 +2,7 @@ use crate::ai;
 use crate::body::{self, rotate, Actor, Drive, Latch, Strike, StrikeKind, PIERCE_SPEED};
 use crate::combat::{Harm, WaveKind, LAYER_REACH};
 use crate::genome::{Mutation, Synergy};
-use crate::hit::{Blow, Origin, Verdict};
+use crate::hit::{Blow, Origin, Verdict, LAST_BREATH};
 use crate::terrain::MAT_VISCOSITY;
 use crate::types::*;
 use crate::world::*;
@@ -16,7 +16,6 @@ const PUFF_LIFETIME: f32 = 5.2;
 const PUFF_DIFFUSION: f32 = 0.42;
 const RISE_STIFFNESS: f32 = 26.0;
 const RISE_DAMPING: f32 = 7.5;
-const REGROWTH_PER_SECOND: f32 = 0.045;
 
 const LIGHT_MASS: f32 = 2.26;
 const BURDEN: f32 = 0.8;
@@ -71,9 +70,12 @@ const STRIKE_RECOVERY_PER_CHARGE: f32 = 0.22;
 const STRIKE_FOLLOW_THROUGH: f32 = 0.18;
 const JAB_CHARGE: f32 = 0.17;
 const LIGHT_CHARGE: f32 = 0.25;
-const JAB_HEFT: f32 = 1.15;
-const FULL_HEFT: f32 = 2.15;
+const JAB_HEFT: f32 = 1.25;
+const FULL_HEFT: f32 = 2.30;
 const OVERSHOOT_HEFT: f32 = 0.75;
+const DASH_GRAZE_HEFT: f32 = 0.45;
+const BITE_STRIKE_PACE: f32 = 0.82;
+const BITE_STRIKE_SPAN: f32 = 0.85;
 const HIT_RELOAD: f32 = 0.18;
 const INTERRUPTIBLE_CHARGE: f32 = 0.05;
 const INTERRUPT_BONUS: f32 = 1.45;
@@ -89,6 +91,9 @@ const OVERSHOOT_WISH: f32 = 0.45;
 const SURGE_SECONDS: f32 = 0.85;
 const BLEED_SHARE: f32 = 0.35;
 const BLEED_RATE: f32 = 0.35;
+const BLEED_CARVE: f32 = 0.35;
+const BLEEDING_WOUND: f32 = 0.05;
+const DEEPEST_BLEED: f32 = 0.80;
 const TWIN_SCREW_PUSH: f32 = 4.8;
 const SURGE_PUSH: f32 = 19.0;
 const SURGE_ENERGY: f32 = 22.0;
@@ -120,7 +125,9 @@ const REBUFF_HEFT: f32 = 0.5;
 const SOLID_HIT: f32 = 16.0;
 const FLESH_PER_DAMAGE: f32 = 0.22;
 const DEATH_SCRAPS: usize = 2;
-const SCRAP_VALUE: f32 = 6.0;
+const SCRAP_VALUE: f32 = 8.0;
+const ROYAL_SCRAPS: usize = 4;
+const ROYAL_SCRAP_VALUE: f32 = 10.0;
 const TROPHY_VALUE: f32 = 9.0;
 const JAW_GRIP: f32 = 0.65;
 const JAW_FORCE: f32 = 1.15;
@@ -150,6 +157,8 @@ const ACID_SOAK_SECONDS: f32 = 3.5;
 const OPEN_WOUND: f32 = 0.15;
 const NECROSIS: f32 = 2.2;
 const DISSOLVED: f32 = 0.98;
+const RIM_DRAIN: f32 = 14.0;
+const RIM_CARVE: f32 = 0.45;
 const TORN_ORGAN_VALUE: f32 = 7.0;
 const RESPAWN_SECONDS: f32 = 4.0;
 const REMATCH_SECONDS: f32 = 1.8;
@@ -202,6 +211,18 @@ impl PlayerCell {
         if wasd.len() > WASD_DEADZONE { wasd.normalized() } else { self.aim_course() }
     }
 
+    pub(crate) fn strike_blade(&self) -> Option<usize> {
+        let aim = self.aim_course();
+        let along = |slot: usize| self.socket(slot).out.dot(aim);
+        (0..self.organs.len())
+            .filter(|&slot| self.organs[slot].kind.is_blade() && !self.on_limb(slot))
+            .max_by(|&a, &b| along(a).total_cmp(&along(b)))
+    }
+
+    fn sap(&mut self, lost: f32) {
+        self.hp = self.hp.min((self.hp - lost).max(LAST_BREATH));
+    }
+
     fn free_steer(&self) -> f32 {
         let gap = self.aim_gap();
         let turn = if gap.len() > AIM_DEADZONE { ai::steer(self.heading, self.ang_vel, gap.angle()) } else { 0.0 };
@@ -231,7 +252,15 @@ impl PlayerCell {
     fn strike_heft(&self) -> f32 {
         let beyond_jab = ((self.strike_charge - LIGHT_CHARGE) / (1.0 - LIGHT_CHARGE)).max(0.0);
         let swing = JAB_HEFT + (FULL_HEFT - JAB_HEFT) * beyond_jab;
-        if self.bursting() { swing } else if self.overshooting() { swing * OVERSHOOT_HEFT } else { 0.0 }
+        if self.lunge > 0.0 {
+            swing
+        } else if self.overshooting() {
+            swing * OVERSHOOT_HEFT
+        } else if self.dash_timer > 0.0 {
+            DASH_GRAZE_HEFT
+        } else {
+            0.0
+        }
     }
 
     fn burst_left(&self) -> f32 {
@@ -456,7 +485,12 @@ impl WorldSim {
         let p = &mut self.players[idx];
         let lost = (p.bleeding * BLEED_RATE).max(1.0).min(p.bleeding / dt) * dt;
         p.bleeding -= lost;
-        p.hp -= lost;
+        p.sap(lost);
+        let worst = (0..body::NODES).max_by(|&a, &b| p.body.wounds[a].total_cmp(&p.body.wounds[b])).unwrap();
+        let depth = p.body.wounds[worst];
+        if lost > 0.0 && depth > BLEEDING_WOUND && depth < DEEPEST_BLEED {
+            p.body.wound(body::node_mount(worst), (lost / p.max_hp * BLEED_CARVE).min(DEEPEST_BLEED - depth));
+        }
         let peer = p.last_attacker_peer;
         p.ledger.taken += lost;
         if let Some(a) = self.players.iter_mut().find(|a| a.peer_id == peer) {
@@ -510,6 +544,9 @@ impl WorldSim {
         if !p.input.free_move {
             return;
         }
+        if p.strike_blade().is_none() {
+            return p.drop_charge();
+        }
         if p.stun > 0.0 || p.parry > 0.0 {
             p.drop_charge();
         }
@@ -538,14 +575,16 @@ impl WorldSim {
 
     fn charge_strike(&mut self, idx: usize) {
         let p = &mut self.players[idx];
+        let Some(slot) = p.strike_blade() else { return p.drop_charge() };
+        let course = p.socket(slot).out;
+        let (pace, span) = if p.organs[slot].kind == OrganKind::Mandible { (BITE_STRIKE_PACE, BITE_STRIKE_SPAN) } else { (1.0, 1.0) };
         let charge = p.charge;
         p.drop_charge();
         p.energy -= (STRIKE_ENERGY + STRIKE_ENERGY_PER_CHARGE * charge).min(p.energy);
-        p.lunge = strike_seconds(charge);
+        p.lunge = strike_seconds(charge) * span;
         p.ramming = p.lunge + STRIKE_FOLLOW_THROUGH;
         p.lunge_cooldown = p.lunge + STRIKE_RECOVERY + STRIKE_RECOVERY_PER_CHARGE * charge;
-        let course = Vec2::from_angle(p.heading);
-        self.launch(idx, course, STRIKE_SPEED + STRIKE_SPEED_PER_CHARGE * charge, charge);
+        self.launch(idx, course, (STRIKE_SPEED + STRIKE_SPEED_PER_CHARGE * charge) * pace, charge);
     }
 
     fn thrust(&mut self, idx: usize, dt: f32) {
@@ -1058,19 +1097,23 @@ impl WorldSim {
                 continue;
             }
             if self.phase == MatchPhase::DryingPuddle && p.pos.len() > self.arena_radius - p.radius() * 1.2 {
-                p.hp -= dt * 14.0;
-            }
-            if self.mode != GameMode::Duel {
-                p.body.heal(REGROWTH_PER_SECOND * dt);
+                p.body.wound(wrap_angle(p.pos.angle() - p.heading), RIM_CARVE * dt);
+                p.sap(RIM_DRAIN * dt);
+                if p.body.max_wound() >= DISSOLVED {
+                    p.hp = 0.0;
+                }
             }
             if p.hp > 0.0 {
                 continue;
             }
+            let peer = p.peer_id;
+            let was_king = peer == self.king_peer();
+            let p = &mut self.players[idx];
             p.hp = 0.0;
             p.alive = false;
             p.lunge = 0.0;
             p.respawn_timer = if self.mode == GameMode::Duel { REMATCH_SECONDS } else { RESPAWN_SECONDS };
-            let (pos, y, vel, peer) = (p.pos, p.y, p.vel, p.peer_id);
+            let (pos, y, vel) = (p.pos, p.y, p.vel);
             p.ledger.deaths += 1;
             p.limbs.clear();
             p.held_graft = None;
@@ -1087,11 +1130,18 @@ impl WorldSim {
             self.fluid.inject_vortex(pos, 5.0, 0.0, -7.0);
             self.wave(WaveKind::Blast, pos, y, 4.5);
             let scraps = [(PickupKind::Flesh, OrganKind::Flagellum, SCRAP_VALUE); DEATH_SCRAPS];
-            let remains = trophy.map(|organ| (PickupKind::TornOrgan, organ, TROPHY_VALUE)).into_iter().chain(scraps);
-            for (k, (kind, organ, value)) in remains.enumerate() {
-                let out = Vec2::from_angle(k as f32 * core::f32::consts::TAU / (DEATH_SCRAPS + 1) as f32 + self.rng.next_f32());
+            let royal = [(PickupKind::Flesh, OrganKind::Flagellum, ROYAL_SCRAP_VALUE); ROYAL_SCRAPS];
+            let bounty = if was_king { &royal[..] } else { &[] };
+            let remains: Vec<_> = trophy.map(|organ| (PickupKind::TornOrgan, organ, TROPHY_VALUE)).into_iter().chain(scraps).chain(bounty.iter().copied()).collect();
+            let arc = core::f32::consts::TAU / remains.len() as f32;
+            for (k, (kind, organ, value)) in remains.into_iter().enumerate() {
+                let out = Vec2::from_angle(k as f32 * arc + self.rng.next_f32());
                 let fling = self.rng.range(2.0, 6.0);
                 self.spawn_pickup(kind, organ, pos + out * 0.8, y, vel + out * fling, value);
+            }
+            let heir = self.players.iter().position(|q| was_king && q.peer_id == slayer && q.alive && q.genome.offer.is_none());
+            if let Some(heir) = heir {
+                self.offer(heir);
             }
             if let Some(kind) = boss {
                 self.boss_falls(idx, kind);
@@ -1149,7 +1199,7 @@ impl WorldSim {
                 Some(o) => {
                     self.harm(idx, o, dose, Harm::Venom);
                 }
-                None => self.players[idx].hp -= dose,
+                None => self.players[idx].sap(dose),
             }
             let p = &mut self.players[idx];
             p.hit_flash = p.hit_flash.max(0.30);
@@ -1506,7 +1556,7 @@ mod tests {
     #[test]
     fn a_jab_already_hurts_and_a_full_charge_hurts_far_more() {
         let (jab, full) = (cut(1, core::f32::consts::FRAC_PI_2), cut(40, core::f32::consts::FRAC_PI_2));
-        assert!((23.5..26.5).contains(&jab) && (34.0..37.0).contains(&full) && full >= jab * 1.35, "jab {jab}, full {full}");
+        assert!((25.0..28.0).contains(&jab) && (34.0..37.0).contains(&full) && full >= jab * 1.35, "jab {jab}, full {full}");
         let [jab, full] = [1, 40].map(|held| cut(held, core::f32::consts::PI));
         assert!(full >= jab * 1.9, "nose to nose: jab {jab}, full {full}");
     }
@@ -1568,7 +1618,7 @@ mod tests {
 
     #[test]
     fn a_hit_in_the_overshoot_glide_still_bites() {
-        for (held, gap, least) in [(1, 7.0, 18.0), (40, 12.0, 30.0)] {
+        for (held, gap, least) in [(1, 7.0, 19.5), (40, 12.0, 30.0)] {
             let mut sim = overshot(rivals(gap), held);
             assert_eq!(sim.players[1].hp, sim.players[1].max_hp);
             let dealt = loop {
@@ -1743,7 +1793,7 @@ mod tests {
     fn a_quick_jab_interrupts_a_charging_rival_and_staggers_them() {
         let cracked = |sim: &WorldSim| sim.events.iter().any(|e| e.kind == EVENT_CHITIN_CRACK);
         let (idle, plain) = jab_into(0.0);
-        assert!((23.5..26.5).contains(&plain) && idle.players[1].stun == 0.0 && !cracked(&idle), "idle rival lost {plain}");
+        assert!((25.0..28.0).contains(&plain) && idle.players[1].stun == 0.0 && !cracked(&idle), "idle rival lost {plain}");
         let (mut sim, countered) = jab_into(0.5);
         let q = &sim.players[1];
         assert!(q.charge == 0.0 && q.was_charging && q.stun >= 0.30 && cracked(&sim), "charge {}, stun {}", q.charge, q.stun);
@@ -1967,5 +2017,105 @@ mod tests {
         };
         let (whole, open) = (carved(0.0), carved(0.25));
         assert!(whole > 0.0 && open > whole * 2.0, "whole membrane lost {whole}, open wound {open}");
+    }
+
+    fn armed(mut sim: WorldSim, organs: &[(OrganKind, f32)]) -> WorldSim {
+        let p = &mut sim.players[0];
+        p.organs = organs.iter().map(|&(kind, at)| OrganSlot::new(kind, 1, at)).collect();
+        p.recompute_derived();
+        p.regrow_body();
+        sim
+    }
+
+    fn release(sim: &mut WorldSim, held: usize, wasd: Vec2, toward: Vec2) {
+        let aim = sim.players[0].pos + toward * 60.0;
+        (0..held).for_each(|_| act(sim, wasd, aim, false, true));
+        act(sim, wasd, aim, false, false);
+        assert!(sim.players[0].lunge > 0.0, "the strike never launched");
+    }
+
+    #[test]
+    fn a_cell_without_a_blade_neither_coils_nor_launches() {
+        let mut sim = armed(pool(0.0), &[(OrganKind::Flagellum, core::f32::consts::PI), (OrganKind::Armor, 0.0)]);
+        let energy = sim.players[0].energy;
+        for tick in 0..90 {
+            act(&mut sim, Vec2::ZERO, FAR, false, tick % 45 < 40);
+            let p = &sim.players[0];
+            assert_eq!((p.charge, p.lunge, p.burst_speed, p.ramming), (0.0, 0.0, 0.0, 0.0), "tick {tick}");
+        }
+        let p = &sim.players[0];
+        assert!(p.pos.len() < 0.1 && p.energy >= energy, "drifted to {:?}", p.pos);
+        assert!(sim.events.iter().all(|e| e.kind != EVENT_DASH));
+    }
+
+    #[test]
+    fn a_side_spike_slashes_along_its_own_mount_and_cuts_as_deep_as_a_lance() {
+        let side = core::f32::consts::FRAC_PI_2;
+        let mut sim = armed(rivals(0.0), &[(OrganKind::Spike, side), (OrganKind::Flagellum, core::f32::consts::PI)]);
+        let rival = &mut sim.players[1];
+        (rival.pos, rival.heading) = (Vec2::new(0.0, 5.0), 0.0);
+        rival.regrow_body();
+        release(&mut sim, 40, Vec2::ZERO, EAST);
+        let course = sim.players[0].burst_dir;
+        assert!(course.dot(EAST.perp()) > 0.99, "slashed along {course:?}");
+        let dealt = loop {
+            if let Some(dealt) = pierced(&sim) {
+                break dealt;
+            }
+            assert!(sim.players[0].lunge > 0.0, "the slash never landed");
+            act(&mut sim, Vec2::ZERO, FAR, false, false);
+        };
+        let lance = cut(40, side);
+        assert!(dealt > lance * 0.9, "slash {dealt}, lance {lance}");
+    }
+
+    #[test]
+    fn the_blade_nearest_the_cursor_strikes_along_its_own_mount_whatever_wasd_says() {
+        use core::f32::consts::{FRAC_PI_2, PI};
+        for (mounts, cursor, mount) in [
+            ([FRAC_PI_2, -FRAC_PI_2], 0.15, FRAC_PI_2),
+            ([FRAC_PI_2, -FRAC_PI_2], -0.15, -FRAC_PI_2),
+            ([0.0, PI], 0.0, 0.0),
+            ([0.0, PI], PI, PI),
+        ] {
+            for wasd in [Vec2::ZERO, Vec2::from_angle(mount), -Vec2::from_angle(mount)] {
+                let mut sim = armed(pool(0.0), &mounts.map(|at| (OrganKind::Spike, at)));
+                release(&mut sim, 20, wasd, Vec2::from_angle(cursor));
+                let p = &sim.players[0];
+                let course = Vec2::from_angle(p.heading + mount);
+                assert!(p.burst_dir.dot(course) > 0.99 && p.vel.dot(course) > 10.0, "cursor {cursor}, {wasd:?} flew {:?} at {:?}", p.burst_dir, p.vel);
+            }
+        }
+    }
+
+    #[test]
+    fn bleeding_widens_a_wound_but_never_kills_or_revives() {
+        let mut sim = pool(0.0);
+        let p = &mut sim.players[0];
+        p.body.wound(0.0, 0.3);
+        p.bleeding = 500.0;
+        for _ in 0..3600 {
+            sim.fester(0, DT);
+            sim.step_vitals(DT);
+            assert!(sim.players[0].alive && sim.players[0].hp >= LAST_BREATH);
+        }
+        let p = &mut sim.players[0];
+        assert_eq!(p.hp, LAST_BREATH);
+        assert!((0.4..=DEEPEST_BLEED + 1e-4).contains(&p.body.max_wound()), "{} deep", p.body.max_wound());
+        (p.hp, p.bleeding) = (0.0, 50.0);
+        sim.fester(0, DT);
+        assert_eq!(sim.players[0].hp, 0.0);
+    }
+
+    #[test]
+    fn a_slain_king_spills_a_royal_bounty_and_offers_the_slayer_a_mutation() {
+        for crowned in [false, true] {
+            let mut sim = rivals(6.0);
+            sim.players[1].kills = u16::from(crowned);
+            (sim.players[1].hp, sim.players[1].last_attacker_peer, sim.players[1].aggro_timer) = (0.0, 1, 1.0);
+            sim.step_vitals(DT);
+            let royal = sim.pickups.iter().filter(|k| k.kind == PickupKind::Flesh && k.value == ROYAL_SCRAP_VALUE).count();
+            assert_eq!((royal, sim.players[0].genome.offer.is_some()), (if crowned { ROYAL_SCRAPS } else { 0 }, crowned));
+        }
     }
 }

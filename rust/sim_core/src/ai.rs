@@ -6,9 +6,11 @@ use crate::terrain::Obstacle;
 use crate::types::*;
 use crate::world::{wrap_angle, Pickup, PlayerCell, Primitive, SporeBomb};
 
-const SIGHT: f32 = 10.5;
+const SIGHT: f32 = 12.5;
 const BOSS_SIGHT: f32 = 32.0;
 const AMBUSH_SIGHT: f32 = 5.0;
+const JUKE_ODDS: f32 = 0.45;
+const JUKE_SECONDS: f32 = 3.0;
 const AT_GRIPS: f32 = 7.0;
 const FLIGHT_SPEED: f32 = 2.5;
 const CHASE_SECONDS: f32 = 5.0;
@@ -17,8 +19,21 @@ const SCREENED_TOLL: f32 = 3.0;
 const TRUCE_SECONDS: f32 = 9.0;
 const FRESH_GRUDGE: f32 = 6.5;
 const DEEP_WOUND: f32 = 0.35;
+const FLEE_WOUND: f32 = 0.50;
+const FLEE_PACE: f32 = 0.95;
+const FLEE_SPAN: f32 = 12.0;
+const FLEE_TURNS: [f32; 5] = [0.0, 0.8, -0.8, 1.6, -1.6];
+const PANIC_GAP: f32 = 8.5;
+const COVER_REACH: f32 = 22.0;
+const COVER_MARGIN: f32 = 1.5;
+const SLINK_PACE: f32 = 0.35;
+const PAST_RIVAL: f32 = -0.3;
 const REMEDY_REACH: f32 = 14.0;
 const FORAGE_REACH: f32 = 24.0;
+const FEAST_REACH: f32 = 34.0;
+const FEAST_VALUE: f32 = 8.0;
+const FEAST_SPREAD: f32 = 4.0;
+const FEAST_COURSES: usize = 4;
 const FORAGE_PACE: f32 = 0.75;
 const FORAGE_GAZE: f32 = 5.0;
 const DETOUR_LEAN: f32 = 1.5;
@@ -61,6 +76,7 @@ const VAULT_LEAN: f32 = 0.5;
 const DUEL_LEAD: f32 = 0.0;
 const DASH_ROOM: f32 = 4.5;
 const WALL_BERTH: f32 = 2.5;
+const WALL_PUSH: f32 = 1.6;
 const PINNED_ROOM: f32 = 1.2;
 const KNOCK_ROOM: f32 = 6.0;
 const KNOCK_ARC: f32 = 0.4;
@@ -78,6 +94,10 @@ const BUCKLER_GAP: f32 = 0.9;
 impl PlayerCell {
     pub fn build_name(&self) -> &'static str {
         BUILDS[self.build].name
+    }
+
+    fn mounts(&self, kind: OrganKind) -> impl Iterator<Item = Vec2> + '_ {
+        (0..self.organs.len()).filter(move |&slot| self.organs[slot].kind == kind).map(|slot| self.socket(slot).out)
     }
 }
 
@@ -168,9 +188,11 @@ pub fn decide_input(cell: &PlayerCell, ctx: &AiContext<'_>) -> (PlayerInput, Opt
     let enemy = nearest_enemy(cell, ctx);
     let maimed = cell.body.max_wound() > DEEP_WOUND && cell.charge == 0.0;
     let remedy = maimed.then(|| nearest_remedy(cell, REMEDY_REACH, ctx)).flatten();
-    let act = match enemy.filter(|_| remedy.is_none()) {
-        Some(rival) => duel(cell, rival, ctx),
-        None => swim(cell, remedy.or_else(|| forage(cell, ctx)).unwrap_or_else(|| patrol(cell, ctx)), ctx),
+    let routed = ctx.mode != GameMode::Duel && cell.boss.is_none() && cell.charge == 0.0 && cell.body.max_wound() >= FLEE_WOUND;
+    let act = match enemy {
+        Some(rival) if routed => flee(cell, rival, ctx),
+        Some(rival) if remedy.is_none() => duel(cell, rival, ctx),
+        _ => swim(cell, remedy.or_else(|| forage(cell, ctx)).unwrap_or_else(|| patrol(cell, ctx)), ctx),
     };
     let input = PlayerInput {
         absorb: cell.genome.offer.is_some_and(|m| {
@@ -190,7 +212,9 @@ fn nearest_enemy<'a>(cell: &PlayerCell, ctx: &AiContext<'a>) -> Option<&'a Enemy
         let friendly = ctx.mode == GameMode::Teams && e.team == cell.team;
         let retaliating = cell.last_attacker_peer == e.peer_id && cell.aggro_timer > 0.0;
         let spared = cell.truce > 0.0 && cell.forsaken == e.peer_id;
-        let unseen = e.hidden && distance(e) > AMBUSH_SIGHT;
+        let tracked = cell.quarry == e.peer_id || retaliating;
+        let juke_roll = chance(cell.whim as f32 * 3.1 + e.peer_id as f32 * 1.7 + (ctx.time / JUKE_SECONDS).floor() * 5.3);
+        let unseen = e.hidden && !cell.hidden && distance(e) > AMBUSH_SIGHT && (!tracked || juke_roll < JUKE_ODDS);
         !friendly && !spared && !unseen && (!e.newborn || retaliating) && distance(e) < sight
     };
     let rivals = ctx.enemies.iter().filter(|e| e.peer_id != cell.peer_id && (ctx.mode == GameMode::Duel || fair(e)));
@@ -203,18 +227,22 @@ fn nearest_spot(cell: &PlayerCell, reach: f32, spots: impl Iterator<Item = (Vec2
     level.filter(|at| distance(at) < reach).min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
-fn loose_pickups<'a>(ctx: &AiContext<'a>, wanted: impl Fn(PickupKind) -> bool + 'a) -> impl Iterator<Item = (Vec2, f32)> + 'a {
-    ctx.pickups.iter().filter(move |k| k.active && k.captor == 0 && wanted(k.kind)).map(|k| (k.pos, k.y))
+fn loose_pickups<'a>(ctx: &AiContext<'a>, wanted: impl Fn(&Pickup) -> bool + 'a) -> impl Iterator<Item = (Vec2, f32)> + 'a {
+    ctx.pickups.iter().filter(move |k| k.active && k.captor == 0 && wanted(k)).map(|k| (k.pos, k.y))
 }
 
 fn nearest_remedy(cell: &PlayerCell, reach: f32, ctx: &AiContext<'_>) -> Option<Vec2> {
-    nearest_spot(cell, reach, loose_pickups(ctx, |kind| kind == PickupKind::Heal))
+    nearest_spot(cell, reach, loose_pickups(ctx, |k| k.kind == PickupKind::Heal))
 }
 
 fn forage(cell: &PlayerCell, ctx: &AiContext<'_>) -> Option<Vec2> {
     let wounded = cell.body.max_wound() > 0.0;
-    wounded.then(|| nearest_remedy(cell, FORAGE_REACH, ctx)).flatten().or_else(|| {
-        let scraps = loose_pickups(ctx, |kind| matches!(kind, PickupKind::Flesh | PickupKind::Biomass));
+    let remedy = wounded.then(|| nearest_remedy(cell, FORAGE_REACH, ctx)).flatten();
+    let rich = |k: &Pickup| k.kind == PickupKind::Biomass && k.value >= FEAST_VALUE;
+    let heaped = |k: &Pickup| rich(k) && loose_pickups(ctx, rich).filter(|(at, _)| (*at - k.pos).len() < FEAST_SPREAD).count() >= FEAST_COURSES;
+    let feast = nearest_spot(cell, FEAST_REACH, loose_pickups(ctx, heaped)).or_else(|| nearest_spot(cell, FEAST_REACH, loose_pickups(ctx, rich)));
+    remedy.or(feast).or_else(|| {
+        let scraps = loose_pickups(ctx, |k| matches!(k.kind, PickupKind::Flesh | PickupKind::Biomass));
         let edible = |species: PrimitiveSpecies| !matches!(species, PrimitiveSpecies::Parasite | PrimitiveSpecies::PlayerClone);
         let prey = ctx.primitives.iter().filter(|m| m.active && m.captor == 0 && edible(m.species));
         nearest_spot(cell, FORAGE_REACH, scraps.chain(prey.map(|m| (m.pos, m.y))))
@@ -227,10 +255,54 @@ fn patrol(cell: &PlayerCell, ctx: &AiContext<'_>) -> Vec2 {
 
 fn swim(cell: &PlayerCell, goal: Vec2, ctx: &AiContext<'_>) -> PlayerInput {
     let toward = (goal - cell.pos).normalized();
-    let detour = screen(cell, goal, ctx).map_or(Vec2::ZERO, |rock| toward.perp() * (way_round(cell, rock, toward) * DETOUR_LEAN));
-    let way = (toward + detour + compute_bomb_dodge(cell, ctx.bombs)).clamp_len(1.0) * FORAGE_PACE;
+    let way = (toward + detour(cell, goal, ctx) + compute_bomb_dodge(cell, ctx.bombs)).clamp_len(1.0) * FORAGE_PACE;
     let gaze = cell.pos + way.normalized() * FORAGE_GAZE;
     PlayerInput { move_x: way.x, move_z: way.y, aim_x: gaze.x, aim_z: gaze.y, ..PlayerInput::default() }
+}
+
+fn refuge(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Option<Vec2> {
+    let to_enemy = enemy.pos - cell.pos;
+    let (toward, found) = (to_enemy.normalized(), to_enemy.len() <= AMBUSH_SIGHT);
+    let away = |least: f32| move |(at, _): &(Vec2, f32)| (*at - cell.pos).normalized().dot(-toward) > least;
+    let grass = |least: f32| {
+        let thickets = ctx.obstacles.iter().filter(move |o| !o.solid() && !(found && (o.pos - cell.pos).len() < o.radius));
+        nearest_spot(cell, COVER_REACH, thickets.map(|o| (o.pos, o.y)).filter(away(least)))
+    };
+    let remedies = loose_pickups(ctx, |k| k.kind == PickupKind::Heal).filter(away(PAST_RIVAL));
+    nearest_spot(cell, REMEDY_REACH, remedies).or_else(|| grass(0.0)).or_else(|| grass(PAST_RIVAL))
+}
+
+fn flee(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> PlayerInput {
+    let to_enemy = enemy.pos - cell.pos;
+    let (gap, toward) = (to_enemy.len(), to_enemy.normalized());
+    let sneaking = cell.hidden && gap > AMBUSH_SIGHT;
+    let way = if sneaking {
+        let ahead = cell.pos - toward * COVER_MARGIN;
+        let covered = ctx.obstacles.iter().any(|o| !o.solid() && (o.y - cell.y).abs() < LAYER_REACH && (o.pos - ahead).len() < o.radius);
+        if covered { -toward * SLINK_PACE } else { Vec2::ZERO }
+    } else {
+        let goal = refuge(cell, enemy, ctx).unwrap_or_else(|| {
+            let open = |course: &Vec2| nearest_wall(cell.pos + *course * DASH_ROOM, cell.y, ctx).room > cell.radius();
+            cell.pos + FLEE_TURNS.map(|turn| rotate(-toward, turn)).into_iter().find(open).unwrap_or(-toward) * FLEE_SPAN
+        });
+        let course = (goal - cell.pos).normalized() + detour(cell, goal, ctx) + shun(cell, ctx) + compute_bomb_dodge(cell, ctx.bombs);
+        course.normalized() * FLEE_PACE
+    };
+    let panicking = !sneaking && gap < PANIC_GAP;
+    let closing = (enemy.vel - cell.vel).dot(-toward) > 0.0;
+    let gland = cell.mounts(OrganKind::Toxin).next();
+    let parting = gland.filter(|_| panicking && cell.energy > WINDED && Bout::read(cell, ctx.time).volleying());
+    let gaze = parting.map_or(if sneaking { -toward } else { way.normalized() }, |out| bring_to_bear(cell, out, toward));
+    let aim = cell.pos + gaze * FORAGE_GAZE;
+    PlayerInput {
+        move_x: way.x,
+        move_z: way.y,
+        aim_x: aim.x,
+        aim_z: aim.y,
+        jet: panicking && closing && can_dash(cell),
+        toxin_bomb: parting.is_some(),
+        ..PlayerInput::default()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -269,6 +341,10 @@ impl Bout {
         };
         Self { seed, phase: clock.fract() * seconds - chance(seed + 2.0) * BOUT_STAGGER, charge, gambit }
     }
+
+    fn volleying(&self) -> bool {
+        (0.0..VOLLEY_BEAT).contains(&self.phase)
+    }
 }
 
 struct Wall {
@@ -292,6 +368,25 @@ fn screen<'a>(cell: &PlayerCell, goal: Vec2, ctx: &AiContext<'a>) -> Option<&'a 
 
 fn way_round(cell: &PlayerCell, rock: &Obstacle, toward: Vec2) -> f32 {
     (cell.pos - rock.pos).dot(toward.perp()).signum()
+}
+
+fn detour(cell: &PlayerCell, goal: Vec2, ctx: &AiContext<'_>) -> Vec2 {
+    let toward = (goal - cell.pos).normalized();
+    screen(cell, goal, ctx).map_or(Vec2::ZERO, |rock| toward.perp() * (way_round(cell, rock, toward) * DETOUR_LEAN))
+}
+
+fn shun(cell: &PlayerCell, ctx: &AiContext<'_>) -> Vec2 {
+    let berth = cell.radius() + WALL_BERTH;
+    walls(cell.pos, cell.y, ctx).fold(Vec2::ZERO, |sum, wall| sum + wall.out * (1.0 - wall.room / berth).max(0.0)) * WALL_PUSH
+}
+
+fn can_dash(cell: &PlayerCell) -> bool {
+    cell.dash_cooldown <= 0.0 && cell.energy > WINDED
+}
+
+fn bring_to_bear(cell: &PlayerCell, out: Vec2, toward: Vec2) -> Vec2 {
+    let astray = wrap_angle(toward.angle() - out.angle());
+    rotate(Vec2::from_angle(cell.heading), astray - astray.clamp(-SPRAY_CONE, SPRAY_CONE))
 }
 
 fn incoming_dart<'a>(cell: &PlayerCell, darts: &'a [Dart]) -> Option<&'a Dart> {
@@ -326,12 +421,11 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
     let braced_at = enemy.charge > BRACED_CHARGE && gap < BRACE_GAP;
     let threatened = stared_at && (lunged_at || braced_at);
     let reflex = chance(bout.seed + 3.0);
-    let can_dash = cell.dash_cooldown <= 0.0 && cell.energy > WINDED;
+    let can_dash = can_dash(cell);
     let winded = cell.energy < WINDED;
 
-    let mounts = |kind: OrganKind| (0..cell.organs.len()).filter(move |&slot| cell.organs[slot].kind == kind).map(|slot| cell.socket(slot).out);
-    let trained = mounts(OrganKind::Needler).any(|out| wrap_angle(out.angle() - toward.angle()).abs() < GUN_CONE);
-    let gland = mounts(OrganKind::Toxin).next();
+    let trained = cell.mounts(OrganKind::Needler).any(|out| wrap_angle(out.angle() - toward.angle()).abs() < GUN_CONE);
+    let gland = cell.mounts(OrganKind::Toxin).next();
     let coils = cell.free_coils();
     let bladeless = !cell.organs.iter().any(|o| o.kind.is_blade());
     let skirmishing = bladeless && (trained || gland.is_some() || coils > 0.0);
@@ -356,13 +450,13 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
     let dash = can_dash && (slipping || pinned || feinting || vaulting);
     let committed = cell.charge > COMMIT_CHARGE && !dash;
 
-    let eager = opening || (0.0..OPENING_BEAT).contains(&bout.phase) && (lined_up || !skirmishing && bout.gambit != Gambit::Stalk);
+    let eager = opening || (0.0..OPENING_BEAT).contains(&bout.phase) && (lined_up || bout.gambit != Gambit::Stalk);
     let winding = if cell.charge > 0.0 { cell.charge < enough || barred } else { eager && in_range && !winded && !resetting && (opening || !yielding) };
-    let shock = winding || dash && cell.charge > 0.0;
+    let shock = !bladeless && (winding || dash && cell.charge > 0.0);
     let striking = cell.lunge > 0.0 || cell.charge > 0.0 && !shock;
     let idle = !dash && !shock && !striking;
 
-    let volleying = (0.0..VOLLEY_BEAT).contains(&bout.phase);
+    let volleying = bout.volleying();
     let surfing = idle && trained && stared_at && lunged_at && !winded && cell.dart_cooldown <= 0.0;
     let shooting = volleying && idle && trained && clear && !barred && cell.energy > WINDED + DART_ENERGY && (GUN_GAP.0..GUN_GAP.1).contains(&gap);
     let spraying = volleying && gland.is_some() && clear && gap < SPRAY_GAP && cell.energy > if resetting || !enemy.armor_angles.is_empty() { WINDED } else { SPRAY_RESERVE };
@@ -391,8 +485,6 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
     };
     let strafe = side * if room(cell.pos + side * (turn * DASH_ROOM)) < 0.0 { -turn } else { turn };
     let closing = ((gap - ring) / RING_SLACK).clamp(-1.0, 1.0);
-    let berth = cell.radius() + WALL_BERTH;
-    let shun = walls(cell.pos, cell.y, ctx).fold(Vec2::ZERO, |sum, wall| sum + wall.out * (1.0 - wall.room / berth).max(0.0));
     let escape = |lean: f32| {
         let ways = [lean, -lean].map(|turn| rotate(-toward, turn));
         ways.into_iter().max_by(|a, b| room(cell.pos + *a * DASH_ROOM).total_cmp(&room(cell.pos + *b * DASH_ROOM))).unwrap()
@@ -406,7 +498,7 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
     } else if surfing {
         escape(SURF_LEAN)
     } else {
-        (toward * closing + strafe * (1.0 - 0.4 * closing.abs()) + shun * 1.6 + compute_bomb_dodge(cell, ctx.bombs)).clamp_len(1.0)
+        (toward * closing + strafe * (1.0 - 0.4 * closing.abs()) + shun(cell, ctx) + compute_bomb_dodge(cell, ctx.bombs)).clamp_len(1.0)
     };
 
     let clumsy = (ctx.time * 1.3 + cell.whim as f32).sin() * CLUMSINESS * (1.0 - cell.skill);
@@ -419,8 +511,7 @@ fn duel(cell: &PlayerCell, enemy: &EnemySnapshot, ctx: &AiContext<'_>) -> Player
         let swing = wrap_angle(threat.angle() - (limb.tip - cell.pos).angle());
         Vec2::from_angle(cell.heading + swing) * (cell.radius() + BUCKLER_GAP)
     } else if let Some(out) = gland.filter(|_| idle && spraying && !shooting) {
-        let astray = wrap_angle(toward.angle() - out.angle());
-        rotate(Vec2::from_angle(cell.heading) * gap, astray - astray.clamp(-SPRAY_CONE, SPRAY_CONE))
+        bring_to_bear(cell, out, toward) * gap
     } else {
         rotate(to_enemy + enemy.vel * DUEL_LEAD, clumsy)
     };
@@ -507,6 +598,7 @@ pub fn steer(heading: f32, spin: f32, goal: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terrain::ObstacleKind;
     use crate::world::WorldSim;
 
     fn bouts(gap: f32, stage: impl Fn(&mut PlayerCell, &mut PlayerCell)) -> Vec<PlayerInput> {
@@ -668,7 +760,7 @@ mod tests {
         assert_eq!(share(&bouts(9.0, |_, _| {}), |i| i.chirp || i.toxin_bomb || i.inhale), 0.0, "a bare duelist has nothing to fire");
         let (mut me, rival) = (PlayerCell::new(-100, true, 2, Vec2::ZERO, DepthLayer::Pelagic), PlayerCell::new(1, false, 1, Vec2::new(9.0, 0.0), DepthLayer::Pelagic));
         graft(&mut me, &[(OrganKind::Needler, 0.48)]);
-        let rock = Obstacle::new(crate::terrain::ObstacleKind::Grain, Vec2::new(4.5, 0.0), 0.0, 1.5, 0.5);
+        let rock = Obstacle::new(ObstacleKind::Grain, Vec2::new(4.5, 0.0), 0.0, 1.5, 0.5);
         assert_eq!(share(&bouts_amid(&me, &rival, &[], &[rock]), |i| i.chirp), 0.0);
     }
 
@@ -733,20 +825,19 @@ mod tests {
     #[test]
     fn a_duelist_that_lost_its_blade_fights_with_what_is_left() {
         let spare = |organs: &'static [(OrganKind, f32)]| move |me: &mut PlayerCell, _: &mut PlayerCell| (graft(me, organs), disarm(me)).0;
-        let armed = share(&bouts(6.0, |_, _| {}), |i| i.shock);
         let gunner = bouts(6.0, spare(&[(OrganKind::Needler, 0.48)]));
         assert_eq!((share(&gunner, |i| i.shock), share(&gunner, |i| i.move_x < 0.0), share(&gunner, |i| i.chirp)), (0.0, 1.0, volleys()), "a gunner keeps its distance and fires");
         let sprayer = bouts(6.0, spare(&[(OrganKind::Toxin, 1.7), (OrganKind::Shock, -0.95)]));
         assert!(sprayer.iter().all(|i| i.toxin_bomb == i.inhale && !i.shock && i.move_x > 0.0), "a sprayer closes in");
         assert_eq!(share(&sprayer, |i| i.toxin_bomb), volleys());
-        assert_eq!(share(&bouts(6.0, |me, _| disarm(me)), |i| i.shock), armed, "with nothing left it still body slams");
+        assert_eq!(share(&bouts(6.0, |me, rival| (disarm(me), rival.stun = 0.3).0), |i| i.shock), 0.0, "without a blade there is nothing to lunge with");
         let cornered = bouts_amid(
             &{ let mut me = PlayerCell::new(-100, true, 2, Vec2::new(12.0, 0.0), DepthLayer::Pelagic); spare(&[(OrganKind::Needler, 0.48)])(&mut me, &mut PlayerCell::new(1, false, 1, Vec2::ZERO, DepthLayer::Pelagic)); me },
             &PlayerCell::new(1, false, 1, Vec2::new(18.0, 0.0), DepthLayer::Pelagic),
             &[],
             &[],
         );
-        assert!(share(&cornered, |i| i.shock) > 0.12, "a rival against the wall gets slammed into it");
+        assert_eq!(share(&cornered, |i| i.shock), 0.0, "not even a rival against the wall is worth an empty lunge");
     }
 
     struct Pond {
@@ -770,7 +861,18 @@ mod tests {
 
         fn pickup(mut self, kind: PickupKind, x: f32, z: f32) -> Self {
             let organ_kind = OrganKind::Flagellum;
-            self.pickups.push(Pickup { active: true, kind, organ_kind, pos: Vec2::new(x, z), y: 0.0, vel: Vec2::ZERO, value: 8.0, ttl: 45.0, captor: 0, digest: 0.0 });
+            self.pickups.push(Pickup { active: true, kind, organ_kind, pos: Vec2::new(x, z), y: 0.0, vel: Vec2::ZERO, value: FEAST_VALUE - 1.0, ttl: 45.0, captor: 0, digest: 0.0 });
+            self
+        }
+
+        fn feast(self, x: f32, z: f32) -> Self {
+            let mut pond = self.pickup(PickupKind::Biomass, x, z);
+            pond.pickups.last_mut().unwrap().value = 9.0;
+            pond
+        }
+
+        fn obstacle(mut self, kind: ObstacleKind, x: f32, z: f32) -> Self {
+            self.obstacles.push(Obstacle::new(kind, Vec2::new(x, z), DepthLayer::Pelagic.y_height(), 5.0, 0.5));
             self
         }
 
@@ -839,6 +941,19 @@ mod tests {
     }
 
     #[test]
+    fn grass_hides_an_ambusher_but_only_sometimes_shakes_off_a_hunter() {
+        let mut pond = Pond::empty().rival(1, 9.0).pickup(PickupKind::Flesh, 0.0, 9.0);
+        pond.rivals[0].hidden = true;
+        let hunting = |me: &PlayerCell| share(&pond.inputs_of(me), |i| i.aim_x > 8.0);
+        assert!(heads(&pond.inputs(), 0.0, 1.0), "an ambusher nobody tracked stays unseen");
+        assert_eq!(hunting(&PlayerCell { hidden: true, ..forager(0.0) }), 1.0, "cells in the grass see each other");
+        for tracker in [PlayerCell { quarry: 1, ..forager(0.0) }, PlayerCell { last_attacker_peer: 1, aggro_timer: 5.0, ..forager(0.0) }] {
+            let pursued = hunting(&tracker);
+            assert!((pursued - (1.0 - JUKE_ODDS)).abs() < 0.1, "pursued {pursued}");
+        }
+    }
+
+    #[test]
     fn a_pond_bot_leaves_newborns_and_forsaken_prey_alone() {
         let mut pond = Pond::empty().rival(1, 6.0).pickup(PickupKind::Biomass, 0.0, 9.0);
         let mut me = forager(0.0);
@@ -871,10 +986,38 @@ mod tests {
     }
 
     #[test]
+    fn a_critically_wounded_pond_bot_dashes_for_the_grass_away_from_its_pursuer() {
+        let mut pond = Pond::empty().rival(1, 6.0).obstacle(ObstacleKind::Mat, 9.0, 3.0).obstacle(ObstacleKind::Mat, -9.0, 12.0);
+        let grass = Vec2::new(-9.0, 12.0).normalized();
+        let flown = |pond: &Pond, wound: f32| {
+            let inputs = pond.inputs_of(&forager(wound));
+            inputs.iter().all(|i| !i.shock && Vec2::new(i.move_x, i.move_z).dot(grass) > FLEE_PACE - 1e-3).then(|| share(&inputs, |i| i.jet))
+        };
+        assert_eq!(flown(&pond, 0.52), Some(0.0), "a rival that stands still is not worth a dash");
+        pond.rivals[0].vel = Vec2::new(-10.0, 0.0);
+        assert_eq!((flown(&pond, 0.52), flown(&pond, FLEE_WOUND - 0.01)), (Some(1.0), None));
+
+        let mut me = PlayerCell { hidden: true, ..forager(0.52) };
+        pond.obstacles[1].pos = Vec2::ZERO;
+        assert!(pond.inputs_of(&me).iter().all(|i| (i.move_x, i.move_z) == (-SLINK_PACE, 0.0) && !i.jet && !i.shock && !i.toxin_bomb), "unseen it slinks away");
+        me.pos = Vec2::new(-4.0, 0.0);
+        assert!(pond.inputs_of(&me).iter().all(|i| (i.move_x, i.move_z) == (0.0, 0.0)), "it never slinks out of its cover");
+    }
+
+    #[test]
+    fn a_pond_bot_converges_on_a_distant_feast_past_nearer_plankton() {
+        let pond = |x: f32| Pond::empty().primitive(PrimitiveSpecies::Photocyte, 0.0, 5.0).feast(x, 0.0);
+        assert!(heads(&pond(30.0).inputs(), 1.0, 0.0));
+        assert!(heads(&pond(FEAST_REACH + 0.1).inputs(), 0.0, 1.0));
+        let heap = (0..FEAST_COURSES).fold(pond(-6.0), |pond, _| pond.feast(30.0, 0.0));
+        assert!(heads(&heap.inputs(), 1.0, 0.0), "a heap outranks a lone pellet nearby");
+    }
+
+    #[test]
     fn a_forager_swims_around_the_rock_in_its_way() {
         let mut sim = WorldSim::new(5, GameMode::Ffa);
         sim.banish_wilds();
-        sim.obstacles = vec![Obstacle::new(crate::terrain::ObstacleKind::Grain, Vec2::new(6.0, 0.0), 0.0, 3.0, 0.5)];
+        sim.obstacles = vec![Obstacle::new(ObstacleKind::Grain, Vec2::new(6.0, 0.0), 0.0, 3.0, 0.5)];
         sim.add_player(-100, true, 1);
         let snack = Vec2::new(12.0, 0.0);
         sim.spawn_pickup(PickupKind::Biomass, OrganKind::Flagellum, snack, 0.0, Vec2::ZERO, 12.0);

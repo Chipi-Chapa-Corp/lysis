@@ -582,6 +582,15 @@ impl PrimordialSim {
     }
 
     #[func]
+    fn get_pond_drama(&self) -> PackedFloat32Array {
+        let king_peer = self.world.king_peer();
+        let king = self.world.players.iter().find(|p| p.peer_id == king_peer);
+        let [peer, king_x, king_z, kills] = king.map_or([0.0; 4], |p| [king_peer as f32, p.pos.x, p.pos.y, p.kills as f32]);
+        let [feasting, feast_x, feast_z, feast_left] = self.world.feast_pos().map_or([0.0; 4], |(at, left)| [1.0, at.x, at.y, left]);
+        PackedFloat32Array::from([peer, king_x, king_z, kills, feasting, feast_x, feast_z, feast_left].as_slice())
+    }
+
+    #[func]
     fn get_primitives_flat(&mut self) -> PackedFloat32Array {
         self.instances.clear();
         for pr in &self.world.primitives {

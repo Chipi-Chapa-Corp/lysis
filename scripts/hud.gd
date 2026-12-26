@@ -13,6 +13,11 @@ const POD_STEP := 66.0
 const POD_LIFT := 80.0
 const POD_EASE := 10.0
 const BUD := 40.0
+const BEACON_MARGIN := 52.0
+const KING_GOLD := Color(1.0, 0.80, 0.24)
+const FEAST_EMERALD := Color(0.45, 0.98, 0.62)
+const CHEVRON: PackedVector2Array = [Vector2(30.0, 0.0), Vector2(19.0, -11.0), Vector2(22.0, 0.0), Vector2(19.0, 11.0)]
+const DIAMOND: PackedVector2Array = [Vector2(8.0, 0.0), Vector2(0.0, -8.0), Vector2(-8.0, 0.0), Vector2(0.0, 8.0)]
 const KEYS: Dictionary[int, String] = {
 	CreatureVisual.Organ.NEEDLER: "Q",
 	CreatureVisual.Organ.TOXIN: "E",
@@ -45,6 +50,13 @@ var _pods: Dictionary[int, Pod] = {}
 var _vigor: Dictionary[int, float] = {}
 var _bud := Pod.new()
 var _jaws := Arsenal.Ability.new(CreatureVisual.Organ.MANDIBLE, KEYS[CreatureVisual.Organ.MANDIBLE], 0.0)
+var _king_peer: int = 0
+var _king_pos: Vector3
+var _king_kills: int = 0
+var _is_king: bool = false
+var _feast_active: bool = false
+var _feast_pos: Vector3
+var _feast_left: float = 0.0
 
 
 func _ready() -> void:
@@ -111,6 +123,18 @@ func sync_genome(genome: PackedFloat32Array, prices: PackedFloat32Array) -> void
 	_offer_left = genome[2]
 	_genome.assign(Array(genome.slice(4)))
 	workshop.sync_genome(_synergies, int(genome[3]), prices, _genome)
+
+
+func sync_drama(drama: PackedFloat32Array, local_peer: int) -> void:
+	if drama.size() < 8:
+		return
+	_king_peer = int(drama[0])
+	_king_pos = Vector3(drama[1], 0.0, drama[2])
+	_king_kills = int(drama[3])
+	_is_king = _king_peer != 0 and _king_peer == local_peer
+	_feast_active = drama[4] > 0.5
+	_feast_pos = Vector3(drama[5], 0.0, drama[6])
+	_feast_left = drama[7]
 
 
 func announce(title: String) -> void:
@@ -188,6 +212,8 @@ func _draw() -> void:
 		_draw_title(afloat)
 		if _alive:
 			_draw_keys(afloat)
+			if camera_ref != null:
+				_draw_beacons(afloat)
 	if winner_peer > 0:
 		_proclaim("You crawled ashore" if winner_peer == multiplayer.get_unique_id() else "Another one crawled ashore")
 	elif not _alive:
@@ -212,6 +238,39 @@ func _draw_keys(opacity: float) -> void:
 	for i in badges.size():
 		var ability := badges[i]
 		Optics.write(self, _pod_center(i, badges.size()) + Vector2(0.0, POD + 15.0), KEYS[ability.organ], 13, Color(Optics.LIGHT, lerpf(0.28, 0.85, _vigor[ability.organ]) * opacity), Optics.Align.CENTER)
+
+
+func _draw_beacons(opacity: float) -> void:
+	if _king_peer != 0 and not _is_king and _is_offscreen(_king_pos):
+		var gold := Color(KING_GOLD, opacity)
+		_point_toward(_king_pos, 3.0, gold)
+		_draw_facet(DIAMOND, gold)
+	if _feast_active and _is_offscreen(_feast_pos):
+		var emerald := Color(FEAST_EMERALD, opacity)
+		_point_toward(_feast_pos, 1.8, emerald)
+		draw_circle(Vector2.ZERO, 6.0, emerald, false, 2.0, true)
+		draw_circle(Vector2.ZERO, 12.0, Color(emerald, 0.6 * opacity), false, 1.5, true)
+	draw_set_transform(Vector2.ZERO)
+
+
+func _is_offscreen(target: Vector3) -> bool:
+	return camera_ref.is_position_behind(target) or not Rect2(Vector2.ZERO, size).grow(-BEACON_MARGIN).has_point(camera_ref.unproject_position(target))
+
+
+func _point_toward(target: Vector3, tempo: float, color: Color) -> void:
+	var seen := camera_ref.to_local(target)
+	var heading := Vector2(seen.x, -seen.y)
+	var reach := Vector2(size.x * 0.5 - BEACON_MARGIN, size.y * 0.5 - (170.0 if heading.y > 0.0 else BEACON_MARGIN))
+	var overshoot := (heading / reach).abs()
+	var pulse := 0.5 + 0.5 * sin(_age * tempo)
+	draw_set_transform(size * 0.5 + heading / maxf(overshoot.x, overshoot.y), heading.angle(), Vector2.ONE * (1.0 + 0.08 * pulse))
+	Optics.glow(self, Vector2.ZERO, 40.0, Color(color, color.a * (0.22 + 0.18 * pulse)))
+	_draw_facet(CHEVRON, color)
+
+
+func _draw_facet(outline: PackedVector2Array, color: Color) -> void:
+	draw_colored_polygon(outline, color)
+	draw_polyline(outline + outline.slice(0, 1), color, 1.0, true)
 
 
 func _draw_offer() -> void:

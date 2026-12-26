@@ -15,16 +15,15 @@ const RIM_TOUCH: f32 = 0.02;
 const RESTITUTION: f32 = 0.25;
 const MAX_SPIN: f32 = 3.5;
 const RIND_GRIP: f32 = 0.45;
-const SPILL_ARC: f32 = 0.32;
 const SPILL_SPEED: f32 = 4.5;
-const SPILL_VALUE: f32 = 4.0;
+const SPILL_VALUE: f32 = 3.0;
 const SHELLS: usize = 7;
 const SHELL_REGROWTH_TICKS: u64 = 900;
-const HEAL_TICKS: u64 = 360;
-const HEAL_CAP: usize = 8;
+const HEAL_TICKS: u64 = 960;
+const HEAL_CAP: usize = 3;
 const HEAL_VALUE: f32 = 10.0;
 const HEAL_DRIFT: f32 = 2.0;
-const RUSTLE_RELOAD: f32 = 8.0;
+const RUSTLE_RELOAD: f32 = 24.0;
 pub const MAT_VISCOSITY: f32 = 0.9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,10 +204,8 @@ impl WorldSim {
             for o in shattered {
                 let breach = o.last_hit_dir.angle();
                 self.events.push(SimEvent::at(EVENT_SHATTER, o.pos + o.last_hit_dir * (o.radius * 0.7), o.y, o.radius, breach));
-                for side in [-1.0, 1.0] {
-                    let out = Vec2::from_angle(breach + side * SPILL_ARC);
-                    self.spawn_flesh(o.pos + out * (o.radius * 0.8), o.y, o.vel + out * SPILL_SPEED, SPILL_VALUE);
-                }
+                let out = Vec2::from_angle(breach);
+                self.spawn_flesh(o.pos + out * (o.radius * 0.8), o.y, o.vel + out * SPILL_SPEED, SPILL_VALUE);
             }
         }
         if self.mode != GameMode::Duel && shells < SHELLS && self.tick % SHELL_REGROWTH_TICKS == 0 {
@@ -455,12 +452,12 @@ mod tests {
         sim.banish_wilds();
         sim.obstacles.clear();
         let y = DepthLayer::Pelagic.y_height();
-        let wall = if rim { sim.arena_radius } else { 13.0 };
-        for (peer, at) in [(1, EAST * (wall - 3.0)), (2, Vec2::new(0.0, 20.0))] {
+        let (wall, runway) = if rim { (sim.arena_radius, 3.0) } else { (13.0, 4.0) };
+        for (peer, at) in [(1, EAST * (wall - runway)), (2, Vec2::new(0.0, 20.0))] {
             sim.add_player(peer, false, peer as u8);
             let p = sim.players.last_mut().unwrap();
             (p.pos, p.heading, p.depth, p.y, p.grace) = (at, 0.0, DepthLayer::Pelagic, y, 0.0);
-            p.organs.clear();
+            p.organs.retain(|o| o.kind == OrganKind::Spike);
             p.recompute_derived();
             p.regrow_body();
         }
@@ -475,7 +472,8 @@ mod tests {
         for tick in 0..40 {
             sim.set_player_input(1, if tick == 0 { burst } else { still() });
             let p = &sim.players[0];
-            let front = p.body.nodes.iter().map(|n| n.pos.x).fold(f32::MIN, f32::max);
+            let tips = p.body.rods.iter().filter(|_| !rim).map(|rod| crate::body::span(&p.body, rod).1.x);
+            let front = p.body.nodes.iter().map(|n| n.pos.x).chain(tips).fold(f32::MIN, f32::max);
             if impact.is_none() && front + p.vel.x * DT > wall - TOUCH {
                 impact = Some(p.vel.x);
             }
@@ -526,14 +524,14 @@ mod tests {
     }
 
     #[test]
-    fn a_shattered_rock_drops_two_small_flesh_chunks_in_every_mode() {
+    fn a_shattered_rock_drops_one_small_flesh_chunk_in_every_mode() {
         for mode in [GameMode::Ffa, GameMode::Teams, GameMode::Coop, GameMode::Duel] {
             let at = EAST * 10.0;
             let mut sim = pond(mode, stone(ObstacleKind::Frustule, at, 1.6));
             sim.chip(0, 1000.0, at + EAST);
             sim.step_obstacles(DT);
             assert!(sim.obstacles.is_empty() && sim.bombs.is_empty());
-            assert!(sim.pickups.iter().map(|k| (k.kind, k.value)).eq([(PickupKind::Flesh, 4.0); 2]), "{mode:?}");
+            assert!(sim.pickups.iter().map(|k| (k.kind, k.value)).eq([(PickupKind::Flesh, 3.0)]), "{mode:?}");
             assert!(sim.pickups.iter().all(|k| k.vel.dot(EAST) > 0.0));
         }
     }
@@ -550,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn grass_sheds_a_heal_every_six_seconds_that_drifts_out_and_never_exceeds_the_cap() {
+    fn grass_sheds_a_heal_every_sixteen_seconds_that_drifts_out_and_never_exceeds_the_cap() {
         for radius in [4.0, 5.6] {
             let at = EAST * 15.0;
             let mut sim = pond(GameMode::Ffa, stone(ObstacleKind::Mat, at, radius));
@@ -580,7 +578,7 @@ mod tests {
         };
         for (dash, lunge) in [(0.2, 0.0), (0.0, 0.2)] {
             let mut sim = rush(dash, lunge, Vec2::ZERO);
-            (0..470).for_each(|_| sim.step_obstacles(DT));
+            (0..1430).for_each(|_| sim.step_obstacles(DT));
             assert_eq!(heals(&sim).len(), 1);
             (0..20).for_each(|_| sim.step_obstacles(DT));
             assert_eq!(heals(&sim).len(), 2);

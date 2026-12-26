@@ -81,6 +81,7 @@ const LURK_RATE := 5.0
 const STRIKE_FADE := 0.35
 const JOLT_FADE := 0.18
 const JOLT_BLEACH := 0.108
+const CROWN_RATE := 3.0
 const KINDLE_RATE := 11.0
 const BLOOM_FADE := 0.7
 const COIL_SQUEEZE := Vector3(-0.24, 0.10, 0.15)
@@ -458,6 +459,7 @@ var in_upwelling: bool = false
 var can_rise: bool = false
 var can_sink: bool = false
 var boss: int = -1
+var is_king: bool = false
 var hidden: bool = false
 var sight: float = 0.0
 var size: float = 1.0
@@ -538,7 +540,7 @@ var _ring_img := Image.create_empty(NODES, 2, false, Image.FORMAT_RGF)
 var _ring_tex: ImageTexture
 var _ring_bytes := PackedByteArray()
 var _aura_glows: Dictionary[StringName, float] = {
-	&"strike": 0.0, &"wind": 0.0, &"storm": 0.0, &"shock": 0.0, &"dying": 0.0, &"bloom": 0.0,
+	&"strike": 0.0, &"wind": 0.0, &"storm": 0.0, &"shock": 0.0, &"dying": 0.0, &"bloom": 0.0, &"crown": 0.0,
 }
 
 
@@ -920,6 +922,7 @@ func _sync_aura(flat: PackedFloat32Array, health: float, delta: float) -> void:
 	_aura_glows[&"shock"] = smoothstep(0.0, JOLT_FADE, flat[9]) * living
 	_aura_glows[&"dying"] = dying * unveiled
 	_aura_glows[&"bloom"] = _bloom * unveiled
+	_aura_glows[&"crown"] = move_toward(_aura_glows[&"crown"], unveiled if is_king and lysis < 0.05 else 0.0, delta * CROWN_RATE)
 	_aura.shine(_aura_glows, stretch)
 	var first := int(flat[19]) + int(flat[21])
 	var arm_n := mini(int(flat[33]), ARMS)

@@ -1,6 +1,6 @@
 use crate::body::{rotate, segment_hits_disc, COIL_LENGTH, TAIL_POINTS};
 use crate::genome::{Mutation, Synergy, LIVE_ARC};
-use crate::hit::{temper, Blow, Origin, Verdict};
+use crate::hit::{temper, Blow, Origin, Verdict, CORE_BREACHED, LAST_BREATH};
 use crate::limb::Limb;
 use crate::terrain::ObstacleKind;
 use crate::types::*;
@@ -358,11 +358,14 @@ impl WorldSim {
         }
         v.cascade_cooldown = CASCADE_RELOAD;
         let burst = CASCADE_DAMAGE + kinds as f32 * 1.6;
-        v.hp -= burst;
+        v.hp = (v.hp - burst).max(LAST_BREATH.min(v.hp));
         v.hit_flash = 1.0;
         v.ledger.taken += burst;
         let worst = (0..crate::body::NODES).max_by(|&i, &j| v.body.wounds[i].total_cmp(&v.body.wounds[j])).unwrap();
         v.body.wound(crate::body::node_mount(worst), 0.5);
+        if v.body.wounds[worst] >= CORE_BREACHED {
+            v.hp = 0.0;
+        }
         let (pos, y) = (v.pos, v.y);
         let a = &mut self.players[attacker];
         a.ledger.dealt[kind as usize] += burst;
@@ -384,7 +387,7 @@ impl WorldSim {
         }
         let dealt = amount * self.heat(victim, attacker, kind);
         let v = &mut self.players[victim];
-        v.hp -= dealt;
+        v.hp = (v.hp - dealt).max(LAST_BREATH.min(v.hp));
         v.hit_flash = v.hit_flash.max((dealt * 0.08).clamp(0.25, 1.0));
         self.credit(victim, attacker, dealt, kind);
         dealt
@@ -574,6 +577,9 @@ impl WorldSim {
                 None => {
                     self.players[i].endure(force, kind, pos);
                     self.players[i].shove(away);
+                    if self.players[i].hp > 0.0 {
+                        self.detach_unsupported_organs(i);
+                    }
                 }
             }
         }
@@ -634,7 +640,7 @@ impl WorldSim {
 
     fn spark_hand(&mut self, idx: usize, limb: usize) {
         let p = &self.players[idx];
-        let l = &p.limbs[limb];
+        let Some(l) = p.limbs.get(limb) else { return };
         let Some(slot) = p.tool_on(l).filter(|&slot| p.organs[slot].kind == OrganKind::Shock) else { return };
         if !l.thrusting() || p.energy < HAND_COIL_ENERGY {
             return;
@@ -706,6 +712,9 @@ impl WorldSim {
             && let Some(near) = author.nearness(pos, y, reach)
         {
             author.scorch(damage * near, STORM_PUSH * near, sum * (1.0 / fuel));
+            if author.hp > 0.0 {
+                self.detach_unsupported_organs(idx);
+            }
         }
         self.wave(WaveKind::Storm, pos, y, reach);
         self.events.push(SimEvent::at(EVENT_STORM, pos, y, fuel, peer as f32));
@@ -1088,6 +1097,35 @@ mod tests {
     }
 
     #[test]
+    fn venom_drain_and_cascades_kill_only_through_a_breached_core() {
+        for (depth, left) in [(0.0, LAST_BREATH), (0.3, LAST_BREATH), (0.65, 0.0)] {
+            let mut sim = range([&[], &[]]);
+            sim.players[1].body.wound(0.0, depth);
+            for _ in 0..400 {
+                for kind in [Harm::Venom, Harm::Drain] {
+                    sim.harm(1, 0, 1.0, kind);
+                    assert!(sim.players[1].hp >= LAST_BREATH, "{kind:?} at depth {depth} left {} hp", sim.players[1].hp);
+                }
+            }
+            assert_eq!((sim.players[1].hp, sim.players[0].ledger.cascades), (LAST_BREATH, 0));
+            sim.harm(1, 0, 1.0, Harm::Shock);
+            assert_eq!((sim.players[1].hp, sim.players[0].ledger.cascades), (left, 1), "a cascade at depth {depth}");
+        }
+    }
+
+    #[test]
+    fn harm_never_revives_a_dying_cell() {
+        for hp in [-5.0, 0.0, 4.0] {
+            let mut sim = range([&[], &[]]);
+            sim.players[1].hp = hp;
+            for kind in [Harm::Venom, Harm::Drain, Harm::Shock] {
+                sim.harm(1, 0, 1.0, kind);
+            }
+            assert_eq!((sim.players[1].hp, sim.players[0].ledger.cascades), (hp, 1));
+        }
+    }
+
+    #[test]
     fn a_needle_is_loaded_only_by_the_nearest_gland_within_reach_and_costs_more() {
         let fired = |organs: &[(OrganKind, f32)]| {
             let mut sim = range([organs, &[]]);
@@ -1302,6 +1340,27 @@ mod tests {
         let ((legacy, _, _), (still, _, promised), (_, spin, _)) = (kick(false, 0.0), kick(true, 0.0), kick(true, 0.6));
         println!("one shot from rest: legacy {legacy:.2} u/s, free {still:.2} u/s; aimed 0.6 rad aside it spins {spin:.2} rad/s");
         assert!((still - promised).abs() < 1e-3 && legacy < 3.0 && spin.abs() < 1e-3, "{still} {promised} {legacy} {spin}");
+    }
+
+    #[test]
+    fn a_blast_or_the_authors_own_storm_tears_off_organs_left_over_a_crater() {
+        let mut vent = range([&[(Toxin, 0.0), (Spike, core::f32::consts::PI)], &[]]);
+        vent.players[0].body.wound(0.0, DETACH_WOUND - 0.01);
+        vent.shockwave(None, Vec2::new(2.0, 0.0), 0.0, 4.5, 20.0, 9.0, Harm::Blast);
+
+        let mut storm = dueling([&[(Limb, 0.0), (Shock, 0.0), (Limb, 2.5), (Shock, 2.5)], &[]]);
+        (0..20).for_each(|_| storm.puff(0, Vec2::new(1.5, 0.0), Vec2::ZERO, 1.0));
+        let author = &mut storm.players[0];
+        author.body.wound(0.0, DETACH_WOUND - 0.01);
+        author.limbs.iter_mut().for_each(|l| l.punch = 0.2);
+        assert!(author.limbs.iter().all(|l| l.thrusting()));
+        storm.try_shock(0);
+
+        for (sim, kept) in [(&vent, &[Spike][..]), (&storm, &[Limb, Shock][..])] {
+            let p = &sim.players[0];
+            assert!(p.hp > 0.0 && p.organs.iter().map(|o| o.kind).eq(kept.iter().copied()), "{:?}", p.organs);
+            assert!(sim.pickups.iter().any(|k| k.kind == PickupKind::TornOrgan));
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ uniform float storm = 0.0;
 uniform float shock = 0.0;
 uniform float dying = 0.0;
 uniform float bloom = 0.0;
+uniform float crown = 0.0;
 uniform float wind = 0.0;
 uniform vec4 swing[2];
 uniform float trail[2];
@@ -96,6 +97,13 @@ void fragment() {
 	}
 	if (bloom > 0.0) {
 		light += vec3(0.62, 1.0, 0.40) * bloom * exp(-outside * mix(1.1, 2.6, bloom)) * (0.16 + 0.30 * grain(vec3(at * 0.4, TIME * 0.2)));
+	}
+	if (crown > 0.0) {
+		float off = (outside - 0.32) / 0.11;
+		float halo = exp(-off * off) + exp(-outside * 3.0) * 0.22;
+		float shimmer = 0.72 + 0.45 * grain(vec3(at * 0.38, TIME * 0.16 + seed));
+		float breath = 0.85 + 0.15 * sin(TIME * 2.6);
+		light += vec3(1.0, 0.50, 0.05) * 0.6 * crown * halo * shimmer * breath;
 	}
 
 	light /= 1.0 + max(light.r, max(light.g, light.b)) / CEILING;

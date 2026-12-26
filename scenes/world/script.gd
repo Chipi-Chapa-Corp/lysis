@@ -62,6 +62,8 @@ var _freeze: int = 0
 var _tempo: float = 1.0
 var _local_pos: Vector3 = Vector3.ZERO
 var _aim_world: Vector3 = Vector3.ZERO
+var _king_peer: int = 0
+var _feast_active: bool = false
 
 
 func _ready() -> void:
@@ -70,6 +72,8 @@ func _ready() -> void:
 	_sim = ClassDB.instantiate("PrimordialSim")
 	add_child(_sim)
 	_sim.call("reset", 0x50120D1A, NetworkManager.selected_game_mode)
+	_king_peer = 0
+	_feast_active = false
 
 	_ocean = Ocean.new()
 	add_child(_ocean)
@@ -335,6 +339,7 @@ func _physics_process(delta: float) -> void:
 func _process(delta: float) -> void:
 	var ahead := 0.0 if _cocoon_open or _freeze > 0 else Engine.get_physics_interpolation_fraction() * _tempo / Engine.physics_ticks_per_second
 	_sync_players(ahead, delta)
+	_sync_drama()
 	_handle_events(_inbox)
 	_inbox.clear()
 	_ocean.sync_state(_sim, ahead, delta)
@@ -344,6 +349,20 @@ func _process(delta: float) -> void:
 	_ocean.set_arena(meta[2], meta[4], 1.0 if int(meta[1]) == 2 else 0.0)
 	_hud.phase = int(meta[1])
 	_hud.winner_peer = int(meta[3])
+
+
+func _sync_drama() -> void:
+	var drama: PackedFloat32Array = _sim.call("get_pond_drama")
+	if drama.size() >= 8:
+		var king := int(drama[0])
+		var feast := drama[4] > 0.5
+		for pid: int in _cells:
+			_cells[pid].is_king = king != 0 and pid == king
+		if king != 0 and king != _king_peer:
+			_hud.announce("You wear the Crown" if king == _local_peer_id else "New Apex in the Pond")
+		_king_peer = king
+		_feast_active = feast
+		_hud.sync_drama(drama, _local_peer_id)
 
 
 func _update_aim_world() -> void:

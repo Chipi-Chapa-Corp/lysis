@@ -59,7 +59,7 @@ const MUTATIONS := [
 	["Leech", "Every wound you deal feeds you."],
 	["Featherweight", "Lighter, quicker, more fragile."],
 ]
-const HAPPENINGS: Array[String] = ["Marine snow", "Parasite swarm", "Riptide", "Red tide", "Venting seabed"]
+const HAPPENINGS: Array[String] = ["Feast in the Pond", "Parasite swarm", "Riptide", "Red tide", "Venting seabed"]
 const BOSSES: Array[String] = ["The Matriarch", "The Dynamo", "The Maw"]
 const BLUNTING := [CreatureVisual.Organ.SPIKE, CreatureVisual.Organ.NEEDLER, CreatureVisual.Organ.ARMOR]
 

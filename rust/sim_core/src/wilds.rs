@@ -5,7 +5,7 @@ use crate::world::*;
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
 pub const FIRST_BOSS: f32 = 75.0;
-pub const FIRST_HAPPENING: f32 = 40.0;
+pub const FIRST_HAPPENING: f32 = 18.0;
 const BOSS_EVERY: f32 = 105.0;
 const BOSS_TOUGHNESS: f32 = 1.9;
 const BROOD_TOUGHNESS: f32 = 0.8;
@@ -13,6 +13,9 @@ const TIDE_PUFFS: usize = 54;
 const RIP_SPEED: f32 = 15.0;
 const RIP_HALF_WIDTH: f32 = 7.0;
 const GEYSER_EVERY: f32 = 0.85;
+const FEAST_ROOM: f32 = 4.2;
+const FEAST_TRIES: usize = 32;
+const MORSEL_ROOM: f32 = 0.4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -72,9 +75,11 @@ pub enum HappeningKind {
 
 impl HappeningKind {
     pub const ALL: [Self; 5] = [Self::MarineSnow, Self::PhageBloom, Self::Riptide, Self::RedTide, Self::Upheaval];
+    const HAZARDS: [Self; 4] = [Self::PhageBloom, Self::Riptide, Self::RedTide, Self::Upheaval];
 
     fn seconds(self) -> f32 {
         match self {
+            Self::MarineSnow => 12.0,
             Self::Riptide => 11.0,
             Self::Upheaval => 9.0,
             _ => 6.0,
@@ -142,8 +147,12 @@ impl WorldSim {
         }
         self.happening_timer -= dt;
         if self.happening_timer <= 0.0 {
-            self.happening_timer = self.rng.range(34.0, 50.0);
-            let kind = HappeningKind::ALL[self.rng.usize(HappeningKind::ALL.len())];
+            self.happening_timer = self.rng.range(26.0, 38.0);
+            let kind = if self.rng.next_f32() < 0.5 {
+                HappeningKind::MarineSnow
+            } else {
+                HappeningKind::HAZARDS[self.rng.usize(HappeningKind::HAZARDS.len())]
+            };
             self.unleash(kind);
         }
         if let Some(mut now) = self.happening {
@@ -159,17 +168,36 @@ impl WorldSim {
             return;
         }
         let (near, y) = crowd[self.rng.usize(crowd.len())];
-        let angle = self.rng.range(0.0, TAU);
-        let at = (near + Vec2::from_angle(angle) * 11.0).clamp_len(self.arena_radius - 8.0);
-        let layer = DepthLayer::ALL.into_iter().min_by(|a, b| (a.y_height() - y).abs().total_cmp(&(b.y_height() - y).abs())).unwrap();
+        let mut angle = self.rng.range(0.0, TAU);
+        let (at, layer) = if kind == HappeningKind::MarineSnow {
+            self.place_obstacle(ObstacleKind::Frustule, DepthLayer::Pelagic.y_height());
+            let reach = (self.arena_radius * 0.45).max(6.0);
+            let mut at = Vec2::from_angle(angle) * self.rng.range(4.0, reach);
+            for _ in 1..FEAST_TRIES {
+                if self.open_water(at, FEAST_ROOM) {
+                    break;
+                }
+                angle = self.rng.range(0.0, TAU);
+                at = Vec2::from_angle(angle) * self.rng.range(4.0, reach);
+            }
+            (at, DepthLayer::Pelagic)
+        } else {
+            (
+                (near + Vec2::from_angle(angle) * 11.0).clamp_len(self.arena_radius - 8.0),
+                DepthLayer::ALL.into_iter().min_by(|a, b| (a.y_height() - y).abs().total_cmp(&(b.y_height() - y).abs())).unwrap(),
+            )
+        };
         let y = layer.y_height();
         match kind {
             HappeningKind::MarineSnow => {
-                for k in 0..16 {
-                    let out = Vec2::from_angle(k as f32 * 2.4) * (1.0 + k as f32 * 0.32);
-                    self.spawn_pickup(PickupKind::Biomass, OrganKind::Flagellum, at + out, y + 5.0, Vec2::ZERO, 11.0);
+                for k in 0..10 {
+                    let out = Vec2::from_angle(k as f32 * 2.4);
+                    let spot = self.nudged_clear(at + out * (0.8 + k as f32 / 3.0), out);
+                    self.spawn_pickup(PickupKind::Biomass, OrganKind::Flagellum, spot, y, Vec2::ZERO, 9.0);
                 }
-                self.place_obstacle(ObstacleKind::Frustule, y);
+                let spot = self.nudged_clear(at, Vec2::from_angle(angle));
+                self.spawn_pickup(PickupKind::Heal, OrganKind::Flagellum, spot, y, Vec2::ZERO, 10.0);
+                self.wave(WaveKind::Blast, at, y, 5.5);
             }
             HappeningKind::PhageBloom => {
                 let empty: Vec<usize> = (0..self.primitives.len()).filter(|&i| !self.primitives[i].active).take(13).collect();
@@ -201,6 +229,17 @@ impl WorldSim {
         self.events.push(SimEvent::at(EVENT_HAPPENING, at, y, kind as u8 as f32, angle));
     }
 
+    fn open_water(&self, at: Vec2, room: f32) -> bool {
+        self.obstacles.iter().filter(|o| o.solid()).all(|o| (at - o.pos).len() > o.radius + room)
+    }
+
+    fn nudged_clear(&self, mut at: Vec2, out: Vec2) -> Vec2 {
+        while !self.open_water(at, MORSEL_ROOM) {
+            at += out * MORSEL_ROOM;
+        }
+        at
+    }
+
     fn carry_on(&mut self, now: &mut Happening, dt: f32) {
         match now.kind {
             HappeningKind::Riptide => {
@@ -228,6 +267,47 @@ impl WorldSim {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feast_in(sim: &mut WorldSim) {
+        sim.pickups.clear();
+        sim.unleash(HappeningKind::MarineSnow);
+        assert_eq!(sim.pickups.len(), 11);
+        for k in &sim.pickups {
+            for o in sim.obstacles.iter().filter(|o| o.solid()) {
+                assert!((k.pos - o.pos).len() > o.radius + k.size(), "{:?} at {:?} is buried in {:?} at {:?}", k.kind, k.pos, o.kind, o.pos);
+            }
+        }
+    }
+
+    #[test]
+    fn two_hundred_feasts_never_bury_a_morsel() {
+        for seed in 0..200 {
+            let mut sim = WorldSim::new(seed, GameMode::Ffa);
+            sim.add_player(1, false, 1);
+            feast_in(&mut sim);
+            let (at, _) = sim.feast_pos().unwrap();
+            assert!(sim.open_water(at, FEAST_ROOM));
+        }
+    }
+
+    #[test]
+    fn a_feast_with_no_open_ground_still_lands_between_the_rocks() {
+        for seed in 0..200 {
+            let mut sim = WorldSim::new(seed, GameMode::Ffa);
+            sim.add_player(1, false, 1);
+            sim.obstacles.clear();
+            for cell in 0..15 * 15 {
+                let at = Vec2::new((cell % 15) as f32 - 7.0, (cell / 15) as f32 - 7.0) * 7.5;
+                sim.obstacles.push(crate::terrain::Obstacle::new(ObstacleKind::Grain, at, DepthLayer::Pelagic.y_height(), 3.0, 0.3));
+            }
+            feast_in(&mut sim);
         }
     }
 }

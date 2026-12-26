@@ -11,7 +11,7 @@ use crate::spatial::SpatialHash;
 use crate::terrain::{Obstacle, ObstacleKind};
 use crate::tongue::Tongue;
 use crate::types::*;
-use crate::wilds::{BossKind, FIRST_HAPPENING, Happening};
+use crate::wilds::{BossKind, FIRST_HAPPENING, Happening, HappeningKind};
 use std::collections::VecDeque;
 
 pub const WORLD_EXTENT: f32 = 72.0;
@@ -45,8 +45,8 @@ pub const SHORE_RADIUS: f32 = 12.0;
 pub const MAX_PRIMITIVES: usize = 560;
 const CLONE_ROOM: usize = 24;
 const WHIMS: usize = 1000;
-pub const MAX_ORGAN_LEVEL: u8 = 8;
-pub const MAX_ORGANS: usize = 12;
+pub const MAX_ORGAN_LEVEL: u8 = 3;
+pub const MAX_ORGANS: usize = 6;
 const PLATE_HEALTH: f32 = 11.0;
 const ORGAN_ROOM: f32 = 0.34;
 pub const UPWELLING_RADIUS: f32 = 2.8;
@@ -285,7 +285,7 @@ impl PlayerCell {
             max_hp: 100.0,
             energy: 100.0,
             max_energy: 100.0,
-            dna: 80.0,
+            dna: 28.0,
             shore_progress: 0.0,
             cocoon_active: false,
             cocoon_timer: 0.0,
@@ -581,7 +581,8 @@ impl PlayerCell {
 
     pub fn merge_target(&self, kind: OrganKind, angle: f32) -> Option<usize> {
         let merge_arc = match kind {
-            OrganKind::Flagellum | OrganKind::Jet => 0.22,
+            OrganKind::Flagellum => 0.09,
+            OrganKind::Jet => 0.22,
             _ => 0.44,
         };
         self.organs
@@ -795,7 +796,6 @@ impl WorldSim {
         let mut cell = PlayerCell::new(peer_id, is_ai, team, pos, DepthLayer::Pelagic);
         cell.whim = self.rng.usize(WHIMS) as i32;
         if is_ai {
-            cell.dna = 20.0;
             // Face tangentially around the reef (patrolling/grazing), NOT straight at the player's spawn!
             cell.heading = wrap_angle(angle + core::f32::consts::FRAC_PI_2);
         } else {
@@ -820,6 +820,18 @@ impl WorldSim {
 
     pub fn remove_player(&mut self, peer_id: i32) {
         self.players.retain(|p| p.peer_id != peer_id);
+    }
+
+    pub fn king_peer(&self) -> i32 {
+        self.players
+            .iter()
+            .filter(|p| p.alive && p.boss.is_none() && p.kills >= 1)
+            .max_by(|a, b| a.kills.cmp(&b.kills).then(a.dna.total_cmp(&b.dna)))
+            .map_or(0, |p| p.peer_id)
+    }
+
+    pub fn feast_pos(&self) -> Option<(Vec2, f32)> {
+        self.happening.filter(|h| h.kind == HappeningKind::MarineSnow).map(|h| (h.at, h.left))
     }
 
     pub fn ensure_solo_rivals(&mut self, desired_ai: usize) {
@@ -1320,7 +1332,47 @@ mod tests {
             cell.attach_or_upgrade_organ(OrganKind::Spike, 0.0);
         }
         let grown = cell.organs.iter().find(|o| o.kind == OrganKind::Spike).unwrap().level;
-        assert_eq!(grown, MAX_ORGAN_LEVEL);
+        assert_eq!((grown, MAX_ORGAN_LEVEL), (3, 3));
+    }
+
+    #[test]
+    fn a_newborn_affords_one_organ_and_never_carries_more_than_six() {
+        let mut sim = alone();
+        assert_eq!(sim.players[0].dna, 28.0);
+        assert!(sim.try_buy_organ(1, OrganKind::Mandible, 1.2));
+        assert!(!sim.try_buy_organ(1, OrganKind::Flagellum, 2.4));
+
+        sim.players[0].dna = 500.0;
+        let bought = [-1.2, 0.6, -0.6, 1.8].map(|at| sim.try_buy_organ(1, OrganKind::Ocellus, at));
+        assert_eq!(bought, [true, true, true, false]);
+        assert_eq!((sim.players[0].organs.len(), MAX_ORGANS), (6, 6));
+    }
+
+    #[test]
+    fn the_king_is_the_living_cell_with_most_kills_then_most_dna() {
+        let mut sim = WorldSim::new(5, GameMode::Ffa);
+        (1..=4).for_each(|peer| sim.add_player(peer, false, peer as u8));
+        assert_eq!(sim.king_peer(), 0);
+
+        for (p, (kills, dna)) in sim.players.iter_mut().zip([(1, 900.0), (3, 10.0), (3, 40.0), (5, 0.0)]) {
+            (p.kills, p.dna) = (kills, dna);
+        }
+        assert_eq!(sim.king_peer(), 4);
+        sim.players[3].alive = false;
+        assert_eq!(sim.king_peer(), 3);
+        sim.players[2].boss = Some(BossKind::Matriarch);
+        assert_eq!(sim.king_peer(), 2);
+    }
+
+    #[test]
+    fn only_marine_snow_is_a_feast() {
+        let mut sim = alone();
+        assert_eq!(sim.feast_pos(), None);
+        for kind in HappeningKind::ALL {
+            let at = Vec2::new(4.0, -7.0);
+            sim.happening = Some(Happening { kind, at, y: 0.0, angle: 0.0, left: 2.5, vent: Vec2::ZERO });
+            assert_eq!(sim.feast_pos(), (kind == HappeningKind::MarineSnow).then_some((at, 2.5)));
+        }
     }
 
     #[test]
@@ -1392,6 +1444,7 @@ mod tests {
         assert!(sim.players[0].vel.len() > 1.5, "W key must thrust forward, got {:?}", sim.players[0].vel);
 
         // Now attach Toxin + Shock -> RMB & LMB MUST fire!
+        sim.players[0].dna = 200.0;
         assert!(sim.try_buy_organ(1, OrganKind::Toxin, -1.6));
         assert!(sim.try_buy_organ(1, OrganKind::Shock, 1.2));
         sim.step(1.0 / 60.0);
@@ -2034,6 +2087,7 @@ mod tests {
     fn workshop_moves_and_removes_organs_with_refund() {
         let mut sim = WorldSim::new(5, GameMode::Ffa);
         sim.add_player(1, false, 1);
+        sim.players[0].dna = OrganKind::Armor.dna_cost();
         assert!(sim.try_buy_organ(1, OrganKind::Armor, -1.2));
         let armor_idx = sim.players[0].organs.iter().position(|o| o.kind == OrganKind::Armor).unwrap();
         assert!(sim.try_move_organ(1, armor_idx, 1.4));

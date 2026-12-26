@@ -1,3 +1,4 @@
+use crate::hit::LAST_BREATH;
 use crate::morsel::{Meeting, Morsel};
 use crate::types::*;
 use crate::world::*;
@@ -180,8 +181,8 @@ impl PrimitiveSpecies {
 
     fn nutrition(self) -> f32 {
         match self {
-            Self::Photocyte => 5.0,
-            Self::Flagellate => 9.0,
+            Self::Photocyte => 3.0,
+            Self::Flagellate => 5.5,
             Self::Scavenger => 3.0,
             Self::Parasite => 8.0,
             Self::PlayerClone => 10.0,
@@ -192,7 +193,7 @@ impl PrimitiveSpecies {
         let dna = self.nutrition() * share;
         match self {
             Self::Photocyte | Self::Flagellate | Self::PlayerClone => Meal::Protein(dna),
-            Self::Scavenger => Meal::Remedy { dna, regrowth: 0.26 * share, mending: 0.22 * share },
+            Self::Scavenger => Meal::Remedy { dna, regrowth: 0.12 * share, mending: 0.12 * share },
             Self::Parasite => Meal::Poison { wound: 0.16 * share },
         }
     }
@@ -247,7 +248,7 @@ impl Pickup {
     fn meal(&self) -> Option<Meal> {
         match self.kind {
             PickupKind::Biomass | PickupKind::Flesh => Some(Meal::Protein(self.value)),
-            PickupKind::Heal => Some(Meal::Remedy { dna: REMEDY_DNA, regrowth: 0.28, mending: 0.25 }),
+            PickupKind::Heal => Some(Meal::Remedy { dna: REMEDY_DNA, regrowth: 0.16, mending: 0.15 }),
             PickupKind::TornOrgan => None,
         }
     }
@@ -468,9 +469,9 @@ impl WorldSim {
             }
             Meeting::Shoved { mount } if hostile && m.chewed == 0.0 => {
                 m.chewed = STING_SECONDS;
-                p.hp -= m.species.sting();
+                p.hp = (p.hp - m.species.sting()).max(LAST_BREATH.min(p.hp));
                 p.hit_flash = 0.8;
-                p.body.wound(mount, 0.35);
+                p.body.wound(mount, 0.06);
                 let out = p.body.mount_dir(mount).angle();
                 self.events.push(SimEvent::at(EVENT_PIERCE, m.pos, m.y, m.species.sting(), out));
             }
@@ -944,7 +945,7 @@ mod tests {
     #[test]
     fn a_heal_pickup_closes_craters_in_every_mode() {
         for mode in MODES {
-            assert_heals(after_pickup(mode, PickupKind::Heal), 2.0, 0.28, 0.25);
+            assert_heals(after_pickup(mode, PickupKind::Heal), 2.0, 0.16, 0.15);
         }
     }
 
@@ -957,7 +958,7 @@ mod tests {
 
     #[test]
     fn a_scavenger_heals_craters() {
-        assert_heals(after_prey(PrimitiveSpecies::Scavenger), 3.0, 0.26, 0.22);
+        assert_heals(after_prey(PrimitiveSpecies::Scavenger), 3.0, 0.12, 0.12);
     }
 
     #[test]
@@ -966,6 +967,34 @@ mod tests {
         assert!((after.body.wound_at(0.0) - before.body.wound_at(0.0) - 0.16).abs() < 0.02, "{}", after.body.wound_at(0.0));
         assert!(after.body.wounds.iter().zip(&before.body.wounds).all(|(now, was)| now >= was));
         assert_eq!((after.dna, after.hp, after.hit_flash), (before.dna, before.hp, 0.7));
+    }
+
+    fn stung(species: PrimitiveSpecies, hp: f32, stings: usize) -> PlayerCell {
+        let mut sim = mauled(GameMode::Ffa);
+        sim.players[0].hp = hp;
+        sim.players[0].body.wounds.fill(0.0);
+        let flank = core::f32::consts::FRAC_PI_2;
+        for sting in 1..=stings {
+            let before = sim.players[0].hp;
+            let at = sim.players[0].body.mount_point(flank);
+            sim.primitives[0] = Primitive::spawn(species, at, DepthLayer::Pelagic, 0.44);
+            sim.step_primitives(DT);
+            let p = &sim.players[0];
+            assert_eq!(sim.events.iter().filter(|e| e.kind == EVENT_PIERCE).count(), sting, "{species:?} must sting every time");
+            assert!(p.hp <= before && p.hp >= LAST_BREATH.min(before), "{species:?} sting {sting}: {before} -> {}", p.hp);
+        }
+        sim.players[0].clone()
+    }
+
+    #[test]
+    fn stings_wound_and_soften_but_never_kill() {
+        for species in [PrimitiveSpecies::Parasite, PrimitiveSpecies::PlayerClone] {
+            let once = stung(species, 60.0, 1);
+            assert_eq!(once.hp, 60.0 - species.sting());
+            assert!(once.body.max_wound() > 0.0 && once.body.max_wound() <= 0.06, "{}", once.body.max_wound());
+            assert_eq!(stung(species, 60.0, 40).hp, LAST_BREATH);
+            assert_eq!(stung(species, 5.0, 3).hp, 5.0);
+        }
     }
 
     #[test]

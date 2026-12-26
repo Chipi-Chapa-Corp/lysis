@@ -698,7 +698,7 @@ fn a_held_sucker_launches_from_the_hand() {
 fn organs_never_share_a_spot_except_for_what_a_hand_holds() {
     let mut p = PlayerCell::new(1, false, 1, Vec2::ZERO, DepthLayer::Pelagic);
     p.organs.clear();
-    for kind in [Spike, Needler, Toxin, Shock, Ocellus, Limb, Mandible, Armor] {
+    for kind in [Spike, Needler, Toxin, Shock, Limb, Armor] {
         assert!(p.attach_or_upgrade_organ(kind, 0.0));
     }
     let limb = p.organs.iter().find(|o| o.kind == Limb).unwrap().angle_offset;
@@ -883,7 +883,7 @@ fn a_shell_spills_from_the_side_it_was_struck_on() {
         let struck = Vec2::from_angle(side);
         sim.chip(0, 1000.0, at + struck * 1.6);
         sim.step_obstacles(DT);
-        assert!(sim.obstacles.is_empty() && sim.pickups.len() == 2);
+        assert!(sim.obstacles.is_empty() && sim.pickups.len() == 1);
         for morsel in &sim.pickups {
             assert!((morsel.pos - at).normalized().dot(struck) > 0.7 && morsel.vel.dot(struck) > 0.0, "struck at {side}, spilled {:?}", morsel.pos - at);
         }

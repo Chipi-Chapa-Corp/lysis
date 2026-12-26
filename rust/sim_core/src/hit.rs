@@ -1,4 +1,4 @@
-use crate::body::NODES;
+use crate::body::{node_mount, NODES};
 use crate::combat::Harm;
 use crate::genome::carrier;
 use crate::types::*;
@@ -20,13 +20,15 @@ const MIN_CRACK: f32 = 0.3;
 pub const MAX_WOUNDS: usize = 8;
 const CLOSED: f32 = 1e-3;
 const UPROOTED: f32 = DETACH_WOUND;
-const CORE_EXPOSED: f32 = 0.78;
-const CORE_BREACHED: f32 = 0.98;
-const BREACHING_BLOW: f32 = 18.0;
+const CORE_EXPOSED: f32 = 0.62;
+pub(crate) const CORE_BREACHED: f32 = 0.90;
+const CORE_ARC: f32 = 0.36;
+const BREACHING_BLOW: f32 = 14.0;
+const CARVING_BLAST: f32 = 6.0;
 const CHEWED: f32 = 0.75;
 const CHEWED_SHARE: f32 = 0.65;
 const WOUND_TOLL: f32 = 0.85;
-const LAST_BREATH: f32 = 12.0;
+pub(crate) const LAST_BREATH: f32 = 12.0;
 pub(crate) const FAN_ARC: f32 = 0.96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +133,13 @@ fn wound_at_mount(wounds: &[f32; NODES], mount: f32) -> f32 {
     wounds[node] + (wounds[next] - wounds[node]) * at.fract()
 }
 
+fn deepest_near(wounds: &[f32; NODES], mount: f32, arc: f32) -> f32 {
+    (0..NODES)
+        .filter(|&i| wrap_angle(node_mount(i) - mount).abs() <= arc)
+        .map(|i| wounds[i])
+        .fold(wound_at_mount(wounds, mount), f32::max)
+}
+
 impl PlayerCell {
     pub fn fans(&self) -> impl Iterator<Item = f32> + '_ {
         let reflexors = (0..self.organs.len()).filter(|&slot| self.organs[slot].kind == OrganKind::Reflexor);
@@ -161,7 +170,15 @@ impl PlayerCell {
     pub(crate) fn endure(&mut self, force: f32, harm: Harm, from: Vec2) {
         if self.grace == 0.0 {
             let mount = self.body.nearest_surface(from).mount();
-            self.hp -= force * if self.find_covering_organ(mount, true, false).is_some() { harm.plate_leak() } else { 1.0 };
+            let plated = self.find_covering_organ(mount, true, false).is_some();
+            let lost = force * if plated { harm.plate_leak() } else { 1.0 };
+            self.hp = self.hp.min((self.hp - lost).max(LAST_BREATH));
+            if !plated && harm != Harm::Venom && lost >= CARVING_BLAST {
+                self.body.wound(mount, harm.cavity() * lost / self.max_hp * self.root_cushion(mount));
+                if wound_at_mount(&self.body.wounds, mount) >= CORE_BREACHED {
+                    self.hp = 0.0;
+                }
+            }
         }
     }
 
@@ -245,13 +262,13 @@ impl WorldSim {
         let v = &mut self.players[victim];
         v.bruises.retain(|b| b.peer != peer || b.origin != origin);
         v.bruises.push(Bruise { peer, origin, force, age: 0.0 });
-        let before = wound_at_mount(&v.body.wounds, mount);
+        let before = deepest_near(&v.body.wounds, mount, CORE_ARC);
         if !plated {
             v.gash(mount, dealt);
             let softened = if v.exposure[Harm::Venom as usize] > 0.0 { ACID_SOFTEN } else { 1.0 };
             v.body.wound(mount, softened * harm.cavity() * dealt / v.max_hp * v.root_cushion(mount));
         }
-        let after = wound_at_mount(&v.body.wounds, mount);
+        let after = deepest_near(&v.body.wounds, mount, CORE_ARC);
         let pierced = !plated && (before >= CORE_EXPOSED || after >= CORE_BREACHED && dealt >= BREACHING_BLOW);
         let lysed = pierced || v.devastated();
         v.hp = if lysed { 0.0 } else { v.hp.min(v.integrity()) };
@@ -504,6 +521,46 @@ mod tests {
             let (heavy, light) = (blows_to_lyse(LUNGE, from), blows_to_lyse(JAB, from));
             assert!(heavy == 2 && (4..=5).contains(&light), "at {from}: {heavy} lunges, {light} jabs");
         }
+    }
+
+    #[test]
+    fn two_adjacent_flank_hits_breach_and_lyse_a_full_cell() {
+        for from in (0..48).map(|step| step as f32 * TAU / 48.0) {
+            for shift in [-0.25, 0.25] {
+                let mut sim = ring(&[]);
+                lunge(&mut sim, LUNGE, from);
+                assert!(sim.players[0].hp > 0.0, "one blow at {from} must not lyse");
+                lunge(&mut sim, LUNGE, from + shift);
+                assert_eq!(sim.players[0].hp, 0.0, "blows at {from} and {shift} beside it");
+            }
+        }
+    }
+
+    #[test]
+    fn small_unowned_damage_never_kills_an_intact_cell() {
+        for harm in [Harm::Venom, Harm::Shock] {
+            let mut sim = ring(&[]);
+            let v = &mut sim.players[0];
+            for _ in 0..200 {
+                v.endure(5.0, harm, Vec2::new(3.0, 0.0));
+                assert!(v.hp >= LAST_BREATH, "{harm:?} drained the cell to {}", v.hp);
+            }
+            assert_eq!((v.hp, v.body.max_wound()), (LAST_BREATH, 0.0), "{harm:?}");
+        }
+    }
+
+    #[test]
+    fn a_heavy_unowned_blast_kills_only_by_breaching_the_core() {
+        let mut sim = ring(&[]);
+        let v = &mut sim.players[0];
+        let from = v.body.mount_point(FRAC_PI_2);
+        while v.hp > 0.0 {
+            assert!(v.hp >= LAST_BREATH && wound_at_mount(&v.body.wounds, FRAC_PI_2) < CORE_BREACHED);
+            v.endure(20.0, Harm::Shock, from);
+        }
+        assert!(wound_at_mount(&v.body.wounds, FRAC_PI_2) >= CORE_BREACHED);
+        v.endure(5.0, Harm::Shock, from);
+        assert_eq!(v.hp, 0.0, "later damage must not revive a lysed cell");
     }
 
     #[test]
