@@ -289,7 +289,7 @@ fn even_a_monster_needs_several_strikes_to_kill() {
         let v = &sim.players[1];
         let (share, crater) = (v.ledger.taken / v.max_hp, v.body.max_wound());
         assert!((0.12..0.40).contains(&share), "one strike of a grown {weapon:?} took {share}");
-        assert!(v.alive && (0.2..0.7).contains(&crater), "one strike of a grown {weapon:?} carved {crater}");
+        assert!(v.alive && (0.2..0.90).contains(&crater), "one strike of a grown {weapon:?} carved {crater}");
     }
 }
 

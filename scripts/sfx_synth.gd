@@ -59,7 +59,7 @@ func _build_bank() -> void:
 	_bank["parry"] = _voice(0.55, 3400.0, func(t: float) -> float: return (sin(TAU * 830.0 * t) * 0.5 + sin(TAU * 1247.0 * t) * 0.35 + sin(TAU * 1983.0 * t) * 0.2) * exp(-t * 9.0) + randf_range(-1.0, 1.0) * exp(-t * 90.0))
 	_bank["blast"] = _voice(0.8, 700.0, func(t: float) -> float: return _tone(110.0, 30.0, 4.0, t) * exp(-t * 6.0) + randf_range(-1.0, 1.0) * exp(-t * 10.0) * 0.7)
 	_bank["storm"] = _voice(1.1, 2200.0, func(t: float) -> float: return randf_range(-1.0, 1.0) * exp(-t * 5.0) * (0.3 + 0.7 * _crackle(t)) + _tone(95.0, 28.0, 3.0, t) * exp(-t * 4.0))
-	_bank["dart"] = _voice(0.13, 2000.0, func(t: float) -> float: return randf_range(-1.0, 1.0) * exp(-t * 60.0) * 0.6 + _tone(620.0, 210.0, 10.0, t) * exp(-t * 34.0) * 0.6)
+	_bank["dart"] = _voice(0.17, 3600.0, func(t: float) -> float: return _tone(240.0, 460.0, 12.0, t) * exp(-t * 46.0) * 0.38 + _tone(125.0, 65.0, 6.0, t) * exp(-t * 30.0) * 0.23 + sin(TAU * 2350.0 * t) * exp(-t * 420.0) * 0.34 + randf_range(-1.0, 1.0) * (exp(-t * 380.0) * 0.26 + exp(-t * 60.0) * 0.09))
 	_bank["punch"] = _voice(0.32, 620.0, func(t: float) -> float: return _tone(170.0, 40.0, 9.0, t) * exp(-t * 14.0) + randf_range(-1.0, 1.0) * exp(-t * 40.0) * 0.8)
 	_bank["shatter"] = _voice(0.7, 3600.0, func(t: float) -> float: return randf_range(-1.0, 1.0) * (exp(-t * 30.0) + 0.4 * exp(-t * 7.0) * _crackle(t)) + sin(TAU * 1480.0 * t) * exp(-t * 16.0) * 0.25)
 	_bank["offer"] = _voice(0.9, 1500.0, func(t: float) -> float: return (sin(TAU * 330.0 * t) + sin(TAU * 495.0 * maxf(0.0, t - 0.16)) * smoothstep(0.14, 0.2, t)) * 0.4 * exp(-t * 4.0))

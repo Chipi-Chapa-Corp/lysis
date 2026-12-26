@@ -893,6 +893,9 @@ impl WorldSim {
         let play = if p.on_limb(slot) { HELD_SWIVEL } else { DART_SWIVEL };
         let swivel = wrap_angle((aim - muzzle).angle() - socket.out.angle()).clamp(-play, play);
         p.recoil(muzzle, rotate(socket.out, swivel));
+        let shot_dir = rotate(socket.out, swivel);
+        self.fluid.push(muzzle, shot_dir * -7.5);
+        self.fluid.push(muzzle + shot_dir * 0.6, shot_dir * 4.5);
         for s in spread {
             let along = rotate(socket.out, swivel + s);
             launched.push(Dart {

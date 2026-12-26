@@ -59,6 +59,10 @@ const CHARGE_SECONDS: f32 = 0.56;
 const CHARGE_HOLD_RATE: f32 = 6.0;
 const CHARGE_LOCK_AT: f32 = 0.35;
 const CHARGE_STEER_FLOOR: f32 = 0.06;
+const FLANK_MOUNT: f32 = 0.20;
+const WHIP_ARC: f32 = 0.08;
+const WHIP_STEER: f32 = 2.6;
+const WHIP_PATIENCE: f32 = 0.55;
 const STRIKE_ENERGY: f32 = 7.0;
 const STRIKE_ENERGY_PER_CHARGE: f32 = 9.0;
 const STRIKE_SPEED: f32 = 16.0;
@@ -223,10 +227,21 @@ impl PlayerCell {
         self.hp = self.hp.min((self.hp - lost).max(LAST_BREATH));
     }
 
+    fn coiled_flank(&self) -> Option<f32> {
+        let slot = self.strike_blade().filter(|_| self.charge > 0.0)?;
+        (self.organs[slot].angle_offset.abs() > FLANK_MOUNT).then(|| self.socket(slot).out.angle())
+    }
+
+    fn whipping(&self) -> bool {
+        let gap = self.aim_gap();
+        gap.len() > AIM_DEADZONE && self.coiled_flank().is_some_and(|flank| wrap_angle(gap.angle() - flank).abs() > WHIP_ARC)
+    }
+
     fn free_steer(&self) -> f32 {
         let gap = self.aim_gap();
-        let turn = if gap.len() > AIM_DEADZONE { ai::steer(self.heading, self.ang_vel, gap.angle()) } else { 0.0 };
-        turn * if self.lunge > 0.0 { STRIKE_STEER } else if self.overshooting() { OVERSHOOT_STEER } else { 1.0 - (1.0 - CHARGE_STEER_FLOOR) * (self.charge / CHARGE_LOCK_AT).clamp(0.0, 1.0) }
+        let bearing = self.coiled_flank().unwrap_or(self.heading);
+        let turn = if gap.len() > AIM_DEADZONE { ai::steer(bearing, self.ang_vel, gap.angle()) } else { 0.0 };
+        turn * if self.lunge > 0.0 { STRIKE_STEER } else if self.overshooting() { OVERSHOOT_STEER } else if self.whipping() { WHIP_STEER } else { 1.0 - (1.0 - CHARGE_STEER_FLOOR) * (self.charge / CHARGE_LOCK_AT).clamp(0.0, 1.0) }
     }
 
     fn bursting(&self) -> bool {
@@ -552,7 +567,8 @@ impl WorldSim {
         }
         let exhausted = p.charge >= 1.0 && p.energy < STRIKE_ENERGY;
         let released = p.charge > 0.0 && (p.was_charging || !p.input.shock);
-        if p.charge >= JAB_CHARGE && (released || exhausted) {
+        let lined_up = p.charge >= WHIP_PATIENCE || !p.whipping();
+        if p.charge >= JAB_CHARGE && (released && lined_up || exhausted) {
             self.charge_strike(idx);
             self.players[idx].was_charging = !released;
         } else if released {
@@ -2048,25 +2064,62 @@ mod tests {
         assert!(sim.events.iter().all(|e| e.kind != EVENT_DASH));
     }
 
-    #[test]
-    fn a_side_spike_slashes_along_its_own_mount_and_cuts_as_deep_as_a_lance() {
-        let side = core::f32::consts::FRAC_PI_2;
-        let mut sim = armed(rivals(0.0), &[(OrganKind::Spike, side), (OrganKind::Flagellum, core::f32::consts::PI)]);
+    fn impale(organs: &[(OrganKind, f32)], held: usize, toward: Vec2) -> (f32, f32) {
+        let mut sim = armed(rivals(0.0), organs);
         let rival = &mut sim.players[1];
-        (rival.pos, rival.heading) = (Vec2::new(0.0, 5.0), 0.0);
+        (rival.pos, rival.heading) = (toward * 5.0, toward.perp().angle());
         rival.regrow_body();
-        release(&mut sim, 40, Vec2::ZERO, EAST);
-        let course = sim.players[0].burst_dir;
-        assert!(course.dot(EAST.perp()) > 0.99, "slashed along {course:?}");
-        let dealt = loop {
-            if let Some(dealt) = pierced(&sim) {
-                break dealt;
+        let mut launched = None;
+        for tick in 0..90 {
+            act(&mut sim, Vec2::ZERO, toward * 60.0, false, tick < held);
+            let p = &sim.players[0];
+            if p.lunge > 0.0 && launched.is_none() {
+                assert!(p.burst_dir.dot(toward) > 0.99, "{organs:?} held {held}: flew {:?} instead of {toward:?}", p.burst_dir);
+                launched = Some(p.heading);
             }
-            assert!(sim.players[0].lunge > 0.0, "the slash never landed");
-            act(&mut sim, Vec2::ZERO, FAR, false, false);
-        };
-        let lance = cut(40, side);
-        assert!(dealt > lance * 0.9, "slash {dealt}, lance {lance}");
+            if let Some(dealt) = pierced(&sim) {
+                return (dealt, launched.unwrap());
+            }
+        }
+        panic!("{organs:?} held {held}: never impaled the rival, launched {launched:?}");
+    }
+
+    #[test]
+    fn a_flank_or_tail_spike_whips_round_and_impales_whoever_is_under_the_cursor() {
+        use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let lances = [1, 40].map(|held| (held, cut(held, FRAC_PI_2)));
+        for mount in [FRAC_PI_4, -FRAC_PI_4, FRAC_PI_2, -FRAC_PI_2] {
+            for organs in [vec![(OrganKind::Spike, mount)], vec![(OrganKind::Spike, mount), (OrganKind::Armor, 0.0)]] {
+                for (held, lance) in lances {
+                    let (dealt, _) = impale(&organs, held, EAST);
+                    assert!(dealt > lance * 0.9, "{organs:?} held {held}: {dealt} against a lance's {lance}");
+                }
+            }
+        }
+        impale(&[(OrganKind::Spike, PI)], 1, EAST);
+    }
+
+    #[test]
+    fn of_two_flank_spikes_the_one_nearer_the_cursor_whips_onto_it() {
+        use core::f32::consts::FRAC_PI_2;
+        for (cursor, mount) in [(0.15, FRAC_PI_2), (-0.15, -FRAC_PI_2)] {
+            for held in [1, 14, 40] {
+                let (_, heading) = impale(&[FRAC_PI_2, -FRAC_PI_2].map(|at| (OrganKind::Spike, at)), held, Vec2::from_angle(cursor));
+                assert!(wrap_angle(cursor - mount - heading).abs() < 0.25, "cursor {cursor} held {held}: nose at {heading}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nose_spike_never_waits_to_line_up() {
+        for bearing in [0.0, 1.5, core::f32::consts::PI] {
+            let mut sim = armed(pool(0.0), &[(OrganKind::Spike, 0.0)]);
+            let launch = (0..30).find(|&tick| {
+                act(&mut sim, Vec2::ZERO, Vec2::from_angle(bearing) * 60.0, false, tick == 0);
+                sim.players[0].lunge > 0.0
+            });
+            assert_eq!(launch, Some(6), "cursor at {bearing}");
+        }
     }
 
     #[test]

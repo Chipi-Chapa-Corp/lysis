@@ -40,7 +40,7 @@ const STARTER: [(OrganKind, f32); 2] = [(OrganKind::Spike, 0.0), (OrganKind::Fla
 pub const BOUT_WINS: u8 = 4;
 pub const BOUT_POOL: [OrganKind; 6] = [OrganKind::Armor, OrganKind::Mandible, OrganKind::Needler, OrganKind::Toxin, OrganKind::Shock, OrganKind::Flagellum];
 const LIMB_TOOLS: [OrganKind; 3] = [OrganKind::Armor, OrganKind::Needler, OrganKind::Shock];
-pub const DETACH_WOUND: f32 = 0.58;
+pub const DETACH_WOUND: f32 = 0.64;
 pub const SHORE_RADIUS: f32 = 12.0;
 pub const MAX_PRIMITIVES: usize = 560;
 const CLONE_ROOM: usize = 24;
@@ -2021,7 +2021,7 @@ mod tests {
         assert_eq!(carrier(&grown.players[0].organs, 3), Some(2));
         let mut held = grown;
         held.players[0].body.wounds = [0.0; NODES];
-        held.players[0].body.wound(1.6, 1.0);
+        held.players[0].body.wound(1.55, 1.0);
         assert!(held.players[0].body.wound_at(1.4) >= DETACH_WOUND);
         held.detach_unsupported_organs(0);
         assert_eq!(held.players[0].organs.len(), 4, "the limb still holds the needler over the wound");

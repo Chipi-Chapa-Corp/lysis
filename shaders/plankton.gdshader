@@ -24,7 +24,7 @@ vec3 kind_box(int kind) {
 	} else if (kind == 5) {
 		return vec3(1.06, 0.76, 1.06);
 	} else if (kind == 7) {
-		return vec3(1.52, 0.36, 0.42);
+		return vec3(1.58, 0.36, 0.42);
 	}
 	return vec3(1.38, 0.96, 1.12);
 }
@@ -112,10 +112,10 @@ float lipid(vec3 p) {
 }
 
 float needle(vec3 p) {
-	float shaft = capsule(p, vec3(-1.2, 0.0, 0.0), vec3(1.4, 0.0, 0.0), 0.13, 0.015);
-	vec3 f = vec3(p.x + 0.95, abs(p.y), abs(p.z));
-	float barbs = capsule(f, vec3(0.1, 0.0, 0.0), vec3(-0.45, 0.16, 0.24), 0.07, 0.01);
-	return min(shaft, barbs) * 0.9;
+	p.z += 0.04 * sin(p.x * 7.0 - TIME * 28.0) * smoothstep(0.2, -1.3, p.x);
+	float shaft = capsule(p, vec3(-1.435, 0.0, 0.0), vec3(1.35, 0.0, 0.0), 0.015, 0.14);
+	float point = length(p.yz) - (1.55 - p.x) * 0.2;
+	return smax(shaft, point, 0.06) * 0.9;
 }
 
 float field(vec3 p, int kind) {
@@ -334,9 +334,16 @@ void fragment() {
 		alpha = clamp(0.55 + rim * 0.5 + core * 0.4, 0.0, 1.0);
 		rough = 0.07;
 	} else if (kind == 7) {
-		albedo = mix(vec3(0.70, 0.62, 0.42), vec3(0.95, 0.92, 0.80), smoothstep(-0.6, 1.2, p.x));
-		through = vec3(0.20, 0.16, 0.08);
-		glow = mix(vec3(0.03, 0.05, 0.05), vec3(0.55, 0.40, 1.6), what.y);
+		float tip = smoothstep(-0.6, 1.2, p.x);
+		float core = smoothstep(0.78, 1.0, facing);
+		vec3 pearl = mix(vec3(0.06, 0.17, 0.17), vec3(0.62, 0.66, 0.56), omf);
+		vec3 calm = mix(vec3(1.10, 0.42, 0.05), vec3(0.10, 0.62, 0.52), tip);
+		vec3 charged = mix(vec3(0.55, 0.10, 3.2), vec3(0.02, 1.3, 2.8), tip);
+		albedo = mix(vec3(0.22, 0.10, 0.03), pearl, tip);
+		through = mix(mix(vec3(0.42, 0.18, 0.04), vec3(0.08, 0.24, 0.23), tip), charged * 0.3, what.y);
+		glow = mix(calm, charged, what.y) * core;
+		alpha = clamp(0.45 + rim * 0.55 + smoothstep(-0.2, 1.2, p.x) * 0.45, 0.0, 1.0);
+		rough = 0.06;
 	} else {
 		albedo = mix(vec3(0.42, 0.13, 0.08), vec3(0.74, 0.42, 0.27), smoothstep(0.35, 0.65, fine)) * (0.6 + 0.6 * micro);
 		albedo = mix(albedo, vec3(0.80, 0.55, 0.32), specks * 0.7);
@@ -346,7 +353,7 @@ void fragment() {
 	}
 	albedo = mix(albedo, vec3(0.75, 0.80, 0.62), cilia / max(cover, 0.01));
 
-	if (kind != 0 && kind != 5 && pixel * t < 0.025) {
+	if (kind != 0 && kind != 5 && kind != 7 && pixel * t < 0.025) {
 		vec3 gp = p * 2.0;
 		float g0 = grain(gp);
 		vec3 bump = vec3(grain(gp + vec3(0.012, 0.0, 0.0)), grain(gp + vec3(0.0, 0.012, 0.0)), grain(gp + vec3(0.0, 0.0, 0.012))) - g0;

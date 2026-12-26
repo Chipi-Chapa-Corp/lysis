@@ -14,8 +14,8 @@ const FLESH: f32 = 1.25;
 const THROUGH_ORGAN: f32 = 1.05;
 const ACID_SOFTEN: f32 = 1.35;
 const DUEL_ORGAN_SHRED: f32 = 0.35;
-const ROOT_GUARD_ARC: f32 = 0.48;
-const ROOT_TOUGHNESS: f32 = 0.35;
+const ROOT_GUARD_ARC: f32 = 0.26;
+const ROOT_TOUGHNESS: f32 = 0.68;
 const MIN_CRACK: f32 = 0.3;
 pub const MAX_WOUNDS: usize = 8;
 const CLOSED: f32 = 1e-3;
@@ -25,8 +25,7 @@ pub(crate) const CORE_BREACHED: f32 = 0.90;
 const CORE_ARC: f32 = 0.36;
 const BREACHING_BLOW: f32 = 14.0;
 const CARVING_BLAST: f32 = 6.0;
-const CHEWED: f32 = 0.75;
-const CHEWED_SHARE: f32 = 0.65;
+const COLLAPSE_SUM: f32 = 3.6;
 const WOUND_TOLL: f32 = 0.85;
 pub(crate) const LAST_BREATH: f32 = 12.0;
 pub(crate) const FAN_ARC: f32 = 0.96;
@@ -199,7 +198,7 @@ impl PlayerCell {
     }
 
     fn devastated(&self) -> bool {
-        self.body.wounds.iter().filter(|&&depth| depth > CHEWED).count() as f32 >= NODES as f32 * CHEWED_SHARE
+        self.body.wounds.iter().sum::<f32>() >= COLLAPSE_SUM
     }
 
     fn integrity(&self) -> f32 {
@@ -213,7 +212,7 @@ impl PlayerCell {
 
     fn root_cushion(&self, mount: f32) -> f32 {
         (0..self.organs.len())
-            .filter(|&slot| self.organs[slot].kind != OrganKind::Armor)
+            .filter(|&slot| self.organs[slot].kind.is_blade())
             .map(|slot| wrap_angle(mount - self.root_mount(slot)).abs())
             .filter(|&dist| dist < ROOT_GUARD_ARC)
             .map(|dist| ROOT_TOUGHNESS + (1.0 - ROOT_TOUGHNESS) * (0.5 - 0.5 * (PI * dist / ROOT_GUARD_ARC).cos()))
@@ -497,13 +496,15 @@ mod tests {
     const JAB: f32 = 8.8;
 
     #[test]
-    fn scattered_outer_hits_never_kill_a_cell_until_the_core_is_breached() {
-        let mut sim = ring(&[]);
-        let dealt: f32 = [0.0, FRAC_PI_2, PI, -FRAC_PI_2].map(|from| lunge(&mut sim, LUNGE, from)).iter().sum();
-        let v = &sim.players[0];
-        assert!(dealt > v.max_hp && v.hp > v.max_hp * 0.4, "{dealt} scattered damage left {} of {}", v.hp, v.max_hp);
-        sim.step(1.0 / 60.0);
-        assert!(sim.players[0].alive);
+    fn scattered_grazes_or_two_spread_lunges_never_collapse_a_cell() {
+        for (force, sides) in [(JAB, &[0.0, FRAC_PI_2, PI, -FRAC_PI_2][..]), (LUNGE, &[0.0, PI])] {
+            let mut sim = ring(&[]);
+            sides.iter().for_each(|&from| { lunge(&mut sim, force, from); });
+            let v = &sim.players[0];
+            assert!(v.hp > v.max_hp * 0.35, "{force} from {sides:?} left {} of {}", v.hp, v.max_hp);
+            sim.step(1.0 / 60.0);
+            assert!(sim.players[0].alive);
+        }
     }
 
     #[test]
@@ -583,6 +584,27 @@ mod tests {
     }
 
     #[test]
+    fn a_four_organ_cell_falls_to_two_focused_or_three_spread_flank_hits() {
+        for blows in [&[1.5, 1.5][..], &[-1.5, -1.5], &[1.5, -1.5, PI]] {
+            let mut sim = ring(&[(Spike, 0.0), (Flagellum, PI), (Toxin, FRAC_PI_2), (Shock, -FRAC_PI_2)]);
+            for &from in blows {
+                assert!(sim.players[0].hp > 0.0, "{blows:?} killed before the blow at {from}");
+                lunge(&mut sim, LUNGE, from);
+            }
+            assert_eq!(sim.players[0].hp, 0.0, "{blows:?} carved {:?}", sim.players[0].body.wounds);
+        }
+    }
+
+    #[test]
+    fn a_blade_root_survives_the_first_lunge() {
+        for blade in [Spike, Mandible] {
+            let mut sim = ring(&[(blade, 0.0), (Flagellum, PI), (Toxin, FRAC_PI_2), (Shock, -FRAC_PI_2)]);
+            lunge(&mut sim, LUNGE, 0.0);
+            assert!(sim.players[0].organs.iter().any(|o| o.kind == blade), "{blade:?} fell off at {}", root_wound(&sim));
+        }
+    }
+
+    #[test]
     fn a_cell_chewed_from_all_sides_lyses() {
         let mut sim = ring(&[]);
         sim.players[0].body.wounds = core::array::from_fn(|i| if i < 16 { 0.76 } else { 0.0 });
@@ -611,7 +633,7 @@ mod tests {
             let mut sim = ring(&[(Limb, 0.0), (Shock, 0.2), (Flagellum, PI)]);
             assert_eq!(carrier(&sim.players[0].organs, 1), Some(0));
             sim.pickups.clear();
-            sim.players[0].body.wound(crater, 0.6);
+            sim.players[0].body.wound(crater, UPROOTED + 0.01);
             let torn = sim.players[0].uproot();
             (torn.len(), sim.players[0].organs.len())
         };
@@ -648,7 +670,7 @@ mod tests {
             lunge(&mut sim, 30.0, 0.0);
             !keeps_spike(&sim)
         });
-        assert!(blows.is_some_and(|blows| blows >= 3) && root_wound(&sim) >= UPROOTED, "{blows:?} blows carved {}", root_wound(&sim));
+        assert!(blows.is_some_and(|blows| blows >= 2) && root_wound(&sim) >= UPROOTED, "{blows:?} blows carved {}", root_wound(&sim));
         assert!(sim.pickups.iter().map(|k| (k.kind, k.organ_kind)).eq([(PickupKind::TornOrgan, Spike)]));
     }
 
@@ -660,7 +682,7 @@ mod tests {
             wound_at_mount(&sim.players[0].body.wounds, from)
         };
         let (root, flank) = (carved(0.0), carved(FRAC_PI_2));
-        assert!(flank > root * 2.8, "flank {flank} against root {root}");
+        assert!(flank > root * 1.5, "flank {flank} against root {root}");
     }
 
     #[test]

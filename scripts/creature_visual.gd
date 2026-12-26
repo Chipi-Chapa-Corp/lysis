@@ -477,6 +477,8 @@ var _material: ShaderMaterial
 var _cilia: ShaderMaterial
 var _lashes: Array[MeshInstance3D] = []
 var _tongues: Array[MeshInstance3D] = []
+var _lash_spines: Array[PackedVector2Array] = []
+var _tongue_spines: Array[PackedVector2Array] = []
 var _bucklers: Array[MeshInstance3D] = []
 var _rupture: Vector2 = Vector2.ZERO
 var _coat: Dictionary
@@ -535,7 +537,6 @@ var _patch_plasma := PackedVector3Array()
 var _patch_membrane := PackedVector3Array()
 var _last_patch_key: int = -1
 var _held_chunk: MeshInstance3D
-var _strand_pts := PackedVector2Array()
 var _ring_img := Image.create_empty(NODES, 2, false, Image.FORMAT_RGF)
 var _ring_tex: ImageTexture
 var _ring_bytes := PackedByteArray()
@@ -577,7 +578,6 @@ func setup(coat: int, seed_value: float) -> void:
 	_patch_pos.resize(MAX_PATCHES)
 	_patch_plasma.resize(MAX_PATCHES)
 	_patch_membrane.resize(MAX_PATCHES)
-	_strand_pts.resize(TAIL_POINTS)
 	_ring_tex = ImageTexture.create_from_image(_ring_img)
 	_material.set_shader_parameter("ring_tex", _ring_tex)
 	_seed = seed_value
@@ -1359,26 +1359,30 @@ func _sync_lashes(flat: PackedFloat32Array, organs: PackedFloat32Array) -> void:
 	for i in _grown.size():
 		if int(organs[i * ORGAN_STRIDE]) == Organ.FLAGELLUM:
 			growth.append(_grown[i])
-	_sync_strands(_lashes, flat, TAIL_BASE, growth, 0.0)
+	_sync_strands(_lashes, _lash_spines, flat, TAIL_BASE, growth, 0.0)
 	growth.resize(int(flat[21]))
 	growth.fill(1.0)
-	_sync_strands(_tongues, flat, TAIL_BASE + count * TAIL_STRIDE, growth, 1.0)
+	_sync_strands(_tongues, _tongue_spines, flat, TAIL_BASE + count * TAIL_STRIDE, growth, 1.0)
 
 
-func _sync_strands(strands: Array[MeshInstance3D], flat: PackedFloat32Array, first: int, growth: Array[float], role: float) -> void:
+func _sync_strands(strands: Array[MeshInstance3D], spines: Array[PackedVector2Array], flat: PackedFloat32Array, first: int, growth: Array[float], role: float) -> void:
 	while strands.size() < growth.size():
 		strands.append(_make_lash())
+		var spine := PackedVector2Array()
+		spine.resize(TAIL_POINTS)
+		spines.append(spine)
 	for k in strands.size():
 		strands[k].visible = k < growth.size()
 		if k >= growth.size():
 			continue
 		var base := first + k * TAIL_STRIDE
+		var pts := spines[k]
 		for i in TAIL_POINTS:
-			_strand_pts[i] = Vector2(flat[base + 1 + i * 2], flat[base + 2 + i * 2])
+			pts[i] = Vector2(flat[base + 1 + i * 2], flat[base + 2 + i * 2])
 		if role == 0.0 and _embers[Kindling.RUSH] > 0.0:
-			_whip_up(_strand_pts, k)
+			_whip_up(pts, k)
 		var material: ShaderMaterial = strands[k].material_override
-		material.set_shader_parameter("spine", _strand_pts)
+		material.set_shader_parameter("spine", pts)
 		material.set_shader_parameter("girth", 1.0 + (flat[base] - 1.0) * 0.13)
 		material.set_shader_parameter("grown", smoothstep(0.0, 1.0, growth[k]))
 		material.set_shader_parameter("role", role)

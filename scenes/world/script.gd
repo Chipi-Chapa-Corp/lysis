@@ -627,8 +627,16 @@ func _handle_events(flat: PackedFloat32Array) -> void:
 				if near:
 					_sfx.play_sfx("burst", -5.0)
 			24:
+				var shot := Vector2.from_angle(flat[i + 4])
+				var shooter: CreatureVisual = _cells.get(int(flat[i + 5]))
+				_sim.call("burst", Debris.BUBBLE, 7, at, shot * 5.0, 1.8, 0.065, FOAM)
+				_sim.call("burst", Debris.BUBBLE, 5, at, shot * -4.0, 1.4, 0.055, FOAM)
+				if shooter != null:
+					_sim.call("burst", Debris.GOO, 4, at, shot * 3.5, 1.2, 0.055, shooter.plasma_color().lightened(0.25))
+				if int(flat[i + 5]) == _local_peer_id:
+					_ocean.punch(-shot * 3.2)
 				if near:
-					_sfx.play_sfx("dart", -14.0)
+					_sfx.play_sfx("dart", -11.0)
 			25:
 				_splash(Debris.SHARD, 5, at, 4.0, 0.06, GLASS)
 				if near:
