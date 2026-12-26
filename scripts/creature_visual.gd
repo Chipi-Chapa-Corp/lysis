@@ -51,11 +51,9 @@ const RIVAL_COATS := 5
 const MAX_PATCHES := 4
 const GRAFT_HEADER := 3
 const PATCH_STRIDE := 3
-const CHUNK_RADIUS := 0.24
+const CHUNK_SPAN := 0.68
 const CHUNK_GAP := 0.36
-const CHUNK_HEIGHT := 0.08
-const CHUNK_GLOW := 2.6
-const CHUNK_BLEND := 0.35
+const CHUNK_HEIGHT := 0.02
 const FINISHABLE := 0.25
 const FINISH_BLUR := 0.02
 const CORE_BARED := Vector2(0.65, 0.95)
@@ -297,6 +295,110 @@ void fragment() {
 	ALPHA = clamp(wash.y * (1.0 + 0.35 * blade) + jet * 0.45, 0.0, 0.95) * smoothstep(1.0, 0.70, age) * hem * clear * presence * overhead(world);
 }
 """
+const CHUNK_CODE := """
+shader_type spatial;
+render_mode unshaded, cull_front, blend_mix, depth_draw_always, shadows_disabled, fog_disabled;
+
+#include "res://shaders/ocean.gdshaderinc"
+
+const float GIRTH = 0.218;
+const vec3 CLOT = vec3(0.16, 0.010, 0.016);
+
+uniform vec3 plasma : source_color;
+uniform vec3 membrane : source_color;
+uniform float seed;
+uniform float lysis = 0.0;
+
+varying vec3 local_point;
+varying flat vec3 local_eye;
+varying flat vec3 half_box;
+varying flat vec3 squeeze;
+
+void vertex() {
+	float clench = 0.05 * sin(TIME * 3.1 + seed * 40.0) + 0.025 * sin(TIME * 7.3);
+	squeeze = vec3(1.0 - clench * 0.5, 1.0 - clench * 0.5, 1.0 + clench);
+	half_box = abs(VERTEX) / GIRTH;
+	local_point = VERTEX / GIRTH;
+	local_eye = (inverse(MODEL_MATRIX) * vec4(CAMERA_POSITION_WORLD, 1.0)).xyz / GIRTH;
+}
+
+float egg(vec3 p, vec3 r) {
+	float k = length(p / r);
+	return k * (k - 1.0) / max(length(p / (r * r)), 1e-4);
+}
+
+float relief(vec3 p) {
+	return (grain(p * 0.35 + seed) - 0.5) * 0.72 + (grain(p * 1.1) - 0.5) * 0.22;
+}
+
+float field(vec3 p) {
+	p *= squeeze;
+	float eaten = lysis * (0.25 + 2.2 * grain(p * 0.6 + seed));
+	return (egg(p, vec3(0.92, 0.62, 0.76)) + relief(p) + eaten) * 0.6;
+}
+
+vec3 slope(vec3 p) {
+	vec2 k = vec2(1.0, -1.0);
+	float e = 0.012;
+	return normalize(k.xyy * field(p + k.xyy * e) + k.yyx * field(p + k.yyx * e) + k.yxy * field(p + k.yxy * e) + k.xxx * field(p + k.xxx * e) + vec3(0.0, 1e-5, 0.0));
+}
+
+void fragment() {
+	vec3 dir = normalize(local_point - local_eye);
+	float pixel = max(length(fwidth(dir)) * 0.7, 0.0002);
+	vec3 enter = min((-half_box - local_eye) / dir, (half_box - local_eye) / dir);
+	float t = max(max(enter.x, enter.y), max(enter.z, 0.0));
+	float far = length(local_point - local_eye);
+	float closest = 1e3;
+	float closest_t = t;
+	for (int i = 0; i < 48 && t < far && closest > 0.4; i++) {
+		float d = field(local_eye + dir * t);
+		float ratio = d / (pixel * t);
+		if (ratio < closest) {
+			closest = ratio;
+			closest_t = t;
+		}
+		t += max(d, pixel * t * 0.35);
+	}
+	float cover = clamp(1.4 - closest, 0.0, 1.0);
+	if (cover < 0.01) {
+		discard;
+	}
+
+	vec3 p = local_eye + dir * closest_t;
+	vec3 n = slope(p);
+	vec3 q = p * squeeze + seed;
+	float fine = grain(q * 0.9);
+	float pits = cells(q * 0.9);
+	float fibre = strands(q * vec3(0.35, 1.3, 1.3), 6.0);
+	float gore = smoothstep(-0.06, 0.08, relief(p * squeeze) + (fine - 0.5) * 0.35 + dot(p, vec3(0.13, 0.03, 0.10)));
+	float nuclei = smoothstep(0.17, 0.07, pits) * (1.0 - gore);
+
+	float e = 0.012;
+	vec3 bump = vec3(grain(q * 2.0 + vec3(e, 0.0, 0.0)), grain(q * 2.0 + vec3(0.0, e, 0.0)), grain(q * 2.0 + vec3(0.0, 0.0, e))) - grain(q * 2.0);
+	n = normalize(n - (bump - n * dot(bump, n)) * mix(1.4, 3.0, gore));
+
+	vec3 v = -dir;
+	float rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.5);
+	vec3 rind = mix(plasma, membrane, smoothstep(0.40, 0.70, fine) * 0.35 + rim * 0.4) * (0.35 + 0.8 * grain(q * 2.7));
+	rind = mix(mix(rind, CLOT, fibre * 0.55), membrane, nuclei * 0.6);
+	vec3 meat = mix(CLOT, mix(CLOT, membrane, 0.35), fibre * 0.7) * (0.4 + fine);
+	vec3 albedo = mix(rind, meat, gore);
+	vec3 through = mix(mix(plasma, membrane, 0.2), CLOT, gore) * 0.26;
+
+	vec3 world = (MODEL_MATRIX * vec4(p * GIRTH, 1.0)).xyz;
+	vec3 wn = normalize(mat3(MODEL_MATRIX) * n);
+	vec3 wv = normalize(CAMERA_POSITION_WORLD - world);
+	float ao = clamp(0.8 + 0.45 * n.y, 0.3, 1.0) * clamp(field(p + n * 0.14) / 0.084, 0.3, 1.0) * mix(1.0, 0.55, gore);
+	vec3 color = lit(world, wn, wv, albedo * 0.75, mix(0.12, 0.20, gore), 0.045, ao, 1.0, through, TIME);
+	color += membrane * rim * (1.0 - gore) * 0.16;
+
+	ALBEDO = submerge(color, world, 1.0 - SCREEN_UV.y);
+	ALPHA = cover * mix(0.94, 1.0, gore) * overhead(world) * (1.0 - smoothstep(0.85, 1.0, lysis));
+	vec4 clip = PROJECTION_MATRIX * VIEW_MATRIX * vec4(world, 1.0);
+	DEPTH = clip.z / clip.w;
+}
+"""
 
 enum Organ { SPIKE, MANDIBLE, FLAGELLUM, JET, TOXIN, SHOCK, ARMOR, SUCKER, LIMB, OCELLUS, NEEDLER, REFLEXOR, VACUOLE, PLASTID }
 enum Kindling { STRIKE, ARM, STORM, RUSH }
@@ -325,8 +427,7 @@ static var _cilia_mesh: ArrayMesh
 static var _brace_mesh: ArrayMesh
 static var _prow_mesh: PlaneMesh
 static var _wake_mesh: ArrayMesh
-static var _chunk_mesh: SphereMesh
-static var _chunk_sheen: GradientTexture2D
+static var _chunk_mesh: BoxMesh
 static var _overlay_shaders: Dictionary[String, Shader] = {}
 static var _rest_outlines := PackedVector2Array()
 
@@ -467,36 +568,8 @@ func setup(coat: int, seed_value: float) -> void:
 	if not solo:
 		_grow_cilia()
 		_grow_overlays()
-		_held_chunk = _make_chunk()
 		_aura = Aura.new(seed_value)
 		add_child(_aura)
-
-
-func _make_chunk() -> MeshInstance3D:
-	if _chunk_mesh == null:
-		_chunk_mesh = SphereMesh.new()
-		_chunk_mesh.radius = CHUNK_RADIUS
-		_chunk_mesh.height = CHUNK_RADIUS * 2.0
-		_chunk_mesh.radial_segments = 12
-		_chunk_mesh.rings = 6
-		var falloff := Gradient.new()
-		falloff.offsets = PackedFloat32Array([0.0, 0.10, 0.20, 0.36, 0.50])
-		falloff.colors = PackedColorArray([Color.WHITE, Color(0.92, 0.92, 0.92), Color(0.58, 0.58, 0.58), Color(0.40, 0.40, 0.40), Color(0.16, 0.16, 0.16)])
-		_chunk_sheen = GradientTexture2D.new()
-		_chunk_sheen.gradient = falloff
-		_chunk_sheen.fill_to = Vector2(0.0, 1.0)
-	var material := StandardMaterial3D.new()
-	material.roughness = 0.25
-	material.emission_enabled = true
-	material.emission_energy_multiplier = CHUNK_GLOW
-	material.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
-	material.emission_texture = _chunk_sheen
-	var chunk := MeshInstance3D.new()
-	chunk.mesh = _chunk_mesh
-	chunk.material_override = material
-	chunk.visible = false
-	add_child(chunk)
-	return chunk
 
 
 func _make_hull(material: ShaderMaterial) -> MeshInstance3D:
@@ -598,6 +671,7 @@ func dissolve(alive: bool, delta: float) -> void:
 	if _cilia != null:
 		_cilia.set_shader_parameter("lysis", lysis)
 		_cilia.set_shader_parameter("rupture", _rupture)
+		_held_chunk.material_override.set_shader_parameter("lysis", lysis)
 	for skin in _lashes:
 		skin.material_override.set_shader_parameter("lysis", lysis)
 	for skin in _tongues:
@@ -899,10 +973,8 @@ func apply_grafts(buffer: PackedFloat32Array, local_peer_id: int) -> void:
 func _hold_chunk(mount: float, donor_coat: Dictionary) -> void:
 	var tip := rest_outline(mount) + rest_normal(mount) * CHUNK_GAP
 	_held_chunk.position = Vector3(tip.x * stretch, CHUNK_HEIGHT, tip.y / stretch)
-	_held_chunk.scale = Vector3.ONE * (1.0 + 0.08 * sin(Time.get_ticks_msec() * 0.008))
-	var material: StandardMaterial3D = _held_chunk.material_override
-	material.albedo_color = donor_coat["membrane"]
-	material.emission = donor_coat["plasma"].lerp(donor_coat["membrane"], CHUNK_BLEND)
+	_held_chunk.material_override.set_shader_parameter("plasma", donor_coat["plasma"])
+	_held_chunk.material_override.set_shader_parameter("membrane", donor_coat["membrane"])
 
 
 func _sync_patches(grafts: PackedFloat32Array, local_peer_id: int) -> void:
@@ -1342,6 +1414,8 @@ func _grow_overlays() -> void:
 		_prow_mesh = PlaneMesh.new()
 		_prow_mesh.size = PROW_SPAN
 		_prow_mesh.center_offset = Vector3(PROW_SPAN.x * 0.5 - HALF_LENGTH, -0.08, 0.0)
+		_chunk_mesh = BoxMesh.new()
+		_chunk_mesh.size = Vector3.ONE * CHUNK_SPAN
 	_brace = _overlay(_brace_mesh, BRACE_CODE, -1)
 	_prow = _overlay(_prow_mesh, PROW_CODE, -2)
 	_prow.material_override.set_shader_parameter(&"guard_arc", BRACE_ARC)
@@ -1350,6 +1424,8 @@ func _grow_overlays() -> void:
 	_wake.top_level = true
 	_wake.extra_cull_margin = 16384.0
 	_trail.resize(WAKE_KNOTS)
+	_held_chunk = _overlay(_chunk_mesh, CHUNK_CODE, 1)
+	_held_chunk.material_override.set_shader_parameter("seed", _seed)
 
 
 func _overlay(mesh: Mesh, code: String, priority: int) -> MeshInstance3D:
