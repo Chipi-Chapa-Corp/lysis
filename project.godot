@@ -10,7 +10,7 @@ config_version=5
 
 [application]
 
-config/name="godot-multiplayer-template"
+config/name="LYSIS"
 run/main_scene="uid://7diwfasegod"
 config/features=PackedStringArray("4.6", "Forward Plus")
 config/icon="res://icon.svg"
@@ -20,10 +20,21 @@ config/icon="res://icon.svg"
 SceneManager="*uid://bg5v5woh4j8dp"
 NetworkManager="*uid://dypv2dgyr3y2l"
 
+[display]
+
+window/size/viewport_width=1920
+window/size/viewport_height=1080
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
 [global_group]
 
 interactable=""
 player=""
+
+[gui]
+
+theme/custom_font="res://fonts/lysis-engraved.ttf"
 
 [input]
 
@@ -60,12 +71,29 @@ jump={
 [physics]
 
 3d/physics_engine="Jolt Physics"
+common/physics_ticks_per_second=120
 
 [rendering]
 
 rendering_device/driver.windows="d3d12"
 lights_and_shadows/directional_shadow/soft_shadow_filter_quality=4
+environment/glow/upscale_mode=0
 
 [steam]
 
 initialization/app_id=480
+
+[shader_globals]
+
+ocean_focus={
+"type": "vec4",
+"value": Vector4(0, 0, 0, 0)
+}
+ocean_noise={
+"type": "sampler3D",
+"value": ""
+}
+ocean_spark={
+"type": "vec4",
+"value": Vector4(0, 0, 0, 0)
+}

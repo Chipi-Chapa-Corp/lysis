@@ -2,3 +2,10 @@
 .godot/
 /android/
 .vscode
+
+# Rust & compiled GDExtension artifacts
+rust/target/
+bin/
+*.so
+*.dll
+*.dylib

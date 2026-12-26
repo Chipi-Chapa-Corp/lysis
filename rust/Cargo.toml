@@ -1,0 +1,6 @@
+[workspace]
+members = ["sim_core", "sim_bridge"]
+resolver = "2"
+
+[profile.release]
+incremental = true
